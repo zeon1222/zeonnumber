@@ -108,6 +108,12 @@ class _PGConnWrapper:
     async def commit(self):
         pass
 
+    async def rollback(self):
+        try:
+            await self._conn.execute("ROLLBACK")
+        except Exception:
+            pass
+
 class _PGExecContext:
     def __init__(self, conn, sql, params):
         self._conn = conn
@@ -525,7 +531,7 @@ async def get_user(user_id: int, username: str = None, ref_id: int = None):
 
 async def update_balance(user_id: int, amount: float):
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET balance = MAX(0.0, ROUND(balance + ?, 2)) WHERE user_id = ?", (amount, user_id))
+        await db.execute("UPDATE users SET balance = GREATEST(0.0, ROUND((balance + ?)::numeric, 2)::double precision) WHERE user_id = ?", (amount, user_id))
         await db.commit()
 
 async def get_setting(key: str, default: str = "") -> str:
@@ -1473,7 +1479,7 @@ async def cmd_repeat_order(message):
     async with aiosqlite.connect(DB_PATH) as db:
         try:
             async with db.execute(
-                "SELECT service, country_id, price FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                "SELECT service, country_id, price FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
                 (uid,)
             ) as cur:
                 row = await cur.fetchone()
@@ -2021,9 +2027,9 @@ async def handle_messages(message):
         elif txt == t["menu_hist"]:
             user_states.pop(uid, None)
             async with aiosqlite.connect(DB_PATH) as db:
-                async with db.execute("SELECT service, phone, price, status FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 5", (uid,)) as cur:
+                async with db.execute("SELECT service, phone, price, status FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 5", (uid,)) as cur:
                     num_rows = await cur.fetchall()
-                async with db.execute("SELECT order_id, service_name, quantity, price, status FROM smm_orders WHERE user_id = ? ORDER BY id DESC LIMIT 5", (uid,)) as cur:
+                async with db.execute("SELECT order_id, service_name, quantity, price, status FROM smm_orders WHERE user_id = ? ORDER BY order_id DESC LIMIT 5", (uid,)) as cur:
                     smm_rows = await cur.fetchall()
             if not num_rows and not smm_rows:
                 await bot.send_message(message.chat.id, "📜 Tarixçə boşdur.")
@@ -2194,7 +2200,7 @@ async def handle_messages(message):
         pcode = message.text.strip().upper()
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("BEGIN IMMEDIATE")
+            await db.execute("BEGIN")
             try:
                 async with db.execute("SELECT amount, uses_left, expires_at FROM promocodes WHERE code = ?", (pcode,)) as cur:
                     row = await cur.fetchone()
