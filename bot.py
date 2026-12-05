@@ -192,7 +192,7 @@ ADMIN_IDS = [6693360037]
 GRIZZLY_URL = "https://api.grizzlysms.com/stubs/handler_api.php"
 USD_TO_AZN = 1.70
 MARGIN = 1.50
-REF_BONUS_PERCENT = 0.10
+REF_JOIN_BONUS = 0.02
 
 MIN_DEPOSIT = 3.0
 DAILY_DEPOSIT_LIMIT = 50.0
@@ -500,7 +500,8 @@ async def init_db():
             "ALTER TABLE orders ADD COLUMN IF NOT EXISTS country_id TEXT DEFAULT '156'",
             "ALTER TABLE orders ADD COLUMN IF NOT EXISTS got_code INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_earned REAL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN IF NOT EXISTS query_credits INTEGER DEFAULT 1"
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS query_credits INTEGER DEFAULT 1",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_join_paid INTEGER DEFAULT 1"
         ]:
             try:
                 await db.execute(alter_sql)
@@ -521,16 +522,21 @@ async def init_db():
 
 async def get_user(user_id: int, username: str = None, ref_id: int = None):
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT balance, is_banned, referrer_id, lang, accepted_rules FROM users WHERE user_id = ?", (user_id,)) as cur:
+        async with db.execute("SELECT balance, is_banned, referrer_id, lang, accepted_rules, COALESCE(ref_join_paid, 1) FROM users WHERE user_id = ?", (user_id,)) as cur:
             row = await cur.fetchone()
         if row is None:
-            ref = ref_id if (ref_id and ref_id != user_id) else None
+            ref = None
+            if ref_id and ref_id != user_id:
+                async with db.execute("SELECT 1 FROM users WHERE user_id = ?", (ref_id,)) as rcur:
+                    if await rcur.fetchone():
+                        ref = ref_id
+            join_paid = 0 if ref else 1
             await db.execute(
-                "INSERT INTO users (user_id, username, balance, is_banned, referrer_id, lang, accepted_rules, is_active) VALUES (?, ?, 0.0, 0, ?, 'az', 0, 1)",
-                (user_id, username or "Yoxdur", ref)
+                "INSERT INTO users (user_id, username, balance, is_banned, referrer_id, lang, accepted_rules, is_active, ref_join_paid) VALUES (?, ?, 0.0, 0, ?, 'az', 0, 1, ?)",
+                (user_id, username or "Yoxdur", ref, join_paid)
             )
             await db.commit()
-            return {"balance": 0.0, "is_banned": 0, "referrer_id": ref, "lang": "az", "accepted_rules": 0}
+            return {"balance": 0.0, "is_banned": 0, "referrer_id": ref, "lang": "az", "accepted_rules": 0, "ref_join_paid": join_paid}
         if username:
             await db.execute("UPDATE users SET username = ?, is_active = 1 WHERE user_id = ?", (username, user_id))
             await db.commit()
@@ -539,7 +545,8 @@ async def get_user(user_id: int, username: str = None, ref_id: int = None):
             "is_banned": row[1],
             "referrer_id": row[2],
             "lang": row[3] or "az",
-            "accepted_rules": row[4] or 0
+            "accepted_rules": row[4] or 0,
+            "ref_join_paid": row[5]
         }
 
 async def update_balance(user_id: int, amount: float):
@@ -628,6 +635,37 @@ async def check_subscription(user_id: int) -> bool:
         print(f"Kanal yoxlama xətası ({ch}):", e)
         return False
 
+async def process_ref_join_bonus(user_id: int):
+    ref_id = None
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN")
+        try:
+            async with db.execute(
+                "UPDATE users SET ref_join_paid = 1 WHERE user_id = ? AND COALESCE(ref_join_paid, 1) = 0 AND referrer_id IS NOT NULL RETURNING referrer_id",
+                (user_id,)
+            ) as cur:
+                row = await cur.fetchone()
+            if not row or not row[0]:
+                await db.rollback()
+                return
+            ref_id = row[0]
+            await db.execute(
+                "UPDATE users SET balance = ROUND((balance + ?)::numeric, 2)::double precision, ref_earned = ROUND((COALESCE(ref_earned, 0) + ?)::numeric, 2)::double precision WHERE user_id = ?",
+                (REF_JOIN_BONUS, REF_JOIN_BONUS, ref_id)
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            return
+    try:
+        await bot.send_message(
+            ref_id,
+            f"👥 <b>Yeni Dəvət Bonusu!</b>\n\nDəvət etdiyiniz istifadəçi qeydiyyatı tamamladı.\n🎁 Balansınıza: <b>+{REF_JOIN_BONUS:.2f} AZN</b> əlavə edildi.",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+
 async def ensure_access(user_id: int, chat_id: int) -> dict | None:
     u = await get_user(user_id)
     t = TEXTS[u["lang"]]
@@ -647,6 +685,9 @@ async def ensure_access(user_id: int, chat_id: int) -> dict | None:
         kb.row(InlineKeyboardButton(t["sub_check"], callback_data="check_sub"))
         await bot.send_message(chat_id, t["sub_req"], reply_markup=kb)
         return None
+    if u.get("referrer_id") and u.get("ref_join_paid", 1) == 0:
+        await process_ref_join_bonus(user_id)
+        u["ref_join_paid"] = 1
     return u
 
 # ================= GRIZZLY API (TIMEOUT + RETRY) =================
@@ -1177,7 +1218,7 @@ async def give_ref_deposit_bonus(user_id: int, deposit_amount: float):
         if not row or not row[0]:
             return
         ref_id = row[0]
-        async with db.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ?", (ref_id,)) as cur:
+        async with db.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ? AND COALESCE(ref_join_paid, 1) = 1", (ref_id,)) as cur:
             cnt_row = await cur.fetchone()
         ref_count = cnt_row[0] if cnt_row else 1
         pct = get_ref_percent(ref_count)
@@ -2124,10 +2165,97 @@ async def handle_messages(message):
             return
         elif txt == t["menu_ref"]:
             user_states.pop(uid, None)
+            from urllib.parse import quote
             async with aiosqlite.connect(DB_PATH) as db:
-                async with db.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ?", (uid,)) as cur:
+                async with db.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ? AND COALESCE(ref_join_paid, 1) = 1", (uid,)) as cur:
                     cnt = (await cur.fetchone())[0]
-            await bot.send_message(message.chat.id, f"👥 Link: <code>https://t.me/{BOT_USERNAME}?start={uid}</code>\n👤 {t.get("invite_count", "Dəvət")}: <b>{cnt}</b>", parse_mode="HTML")
+                async with db.execute("SELECT COALESCE(ref_earned, 0) FROM users WHERE user_id = ?", (uid,)) as cur:
+                    erow = await cur.fetchone()
+                    earned = round(float(erow[0] or 0.0), 2) if erow else 0.0
+            ref_link = f"https://t.me/{BOT_USERNAME}?start={uid}"
+            pct = int(get_ref_percent(cnt) * 100)
+            lang = u["lang"]
+
+            if lang == "ru":
+                promo_msg = (
+                    f"🚀 <b>Виртуальные номера, SMM и бесплатные инструменты — в одном боте!</b>\n\n"
+                    f"📱 <b>Номера:</b> WhatsApp, Telegram, Instagram, TikTok (20+ стран, авто-возврат если нет SMS)\n"
+                    f"📈 <b>SMM услуги:</b> Instagram, TikTok, Telegram, YouTube\n"
+                    f"📧 <b>Временная почта:</b> OTP-почта от {TEMP_MAIL_PRICE} AZN\n"
+                    f"🛠 <b>Бесплатно:</b> Загрузчик TikTok/Reels без водяного знака и BIN чекер\n\n"
+                    f"👇 <b>Переходи и пользуйся:</b>\n{ref_link}"
+                )
+                share_plain = "🚀 Виртуальные номера (WhatsApp, TG, IG, TikTok), SMM и бесплатный загрузчик видео — всё в одном боте!"
+                next_info = f"до 10%: <b>{11 - cnt}</b>" if cnt <= 10 else (f"до 15%: <b>{31 - cnt}</b>" if cnt <= 30 else "🏆 Макс. уровень")
+                stat_msg = (
+                    f"📊 <b>Ваша реферальная статистика</b>\n\n"
+                    f"🔗 Ссылка: <code>{ref_link}</code>\n"
+                    f"👤 Приглашено (подтв.): <b>{cnt}</b>\n"
+                    f"🏆 Текущий уровень: <b>{pct}%</b> ({next_info})\n"
+                    f"💰 Заработано: <b>{earned:.2f} AZN</b>\n\n"
+                    f"🎁 За каждого друга: <b>+{REF_JOIN_BONUS:.2f} AZN</b>\n"
+                    f"💸 С каждого пополнения друзей: <b>{pct}%</b>\n"
+                    f"<i>Уровни: 0-10 (5%) | 11-30 (10%) | 31+ (15%)</i>\n\n"
+                    f"👆 <i>Скопируйте или перешлите сообщение выше в группы, либо нажмите кнопку ниже:</i>"
+                )
+                share_btn_txt = "📤 Поделиться в чат / группу"
+            elif lang == "en":
+                promo_msg = (
+                    f"🚀 <b>Virtual Numbers, SMM & Free Tools — All in One Bot!</b>\n\n"
+                    f"📱 <b>Virtual Numbers:</b> WhatsApp, Telegram, Instagram, TikTok (20+ countries, auto-refund if no SMS)\n"
+                    f"📈 <b>SMM Services:</b> Instagram, TikTok, Telegram, YouTube\n"
+                    f"📧 <b>Temp Mail:</b> Disposable OTP email from {TEMP_MAIL_PRICE} AZN\n"
+                    f"🛠 <b>Free Tools:</b> No-watermark TikTok/Reels downloader & BIN Checker\n\n"
+                    f"👇 <b>Join and try now:</b>\n{ref_link}"
+                )
+                share_plain = "🚀 Virtual numbers (WhatsApp, TG, IG, TikTok), SMM services & free video downloader in one bot!"
+                next_info = f"to 10%: <b>{11 - cnt}</b>" if cnt <= 10 else (f"to 15%: <b>{31 - cnt}</b>" if cnt <= 30 else "🏆 Max tier")
+                stat_msg = (
+                    f"📊 <b>Your Referral Statistics</b>\n\n"
+                    f"🔗 Your link: <code>{ref_link}</code>\n"
+                    f"👤 Verified invites: <b>{cnt}</b>\n"
+                    f"🏆 Current tier: <b>{pct}%</b> ({next_info})\n"
+                    f"💰 Total earned: <b>{earned:.2f} AZN</b>\n\n"
+                    f"🎁 Per verified invite: <b>+{REF_JOIN_BONUS:.2f} AZN</b>\n"
+                    f"💸 From friends' top-ups: <b>{pct}%</b>\n"
+                    f"<i>Tiers: 0-10 (5%) | 11-30 (10%) | 31+ (15%)</i>\n\n"
+                    f"👆 <i>Copy or forward the message above to groups, or tap the button below:</i>"
+                )
+                share_btn_txt = "📤 Share to Group / Friend"
+            else:
+                promo_msg = (
+                    f"🚀 <b>Virtual Nömrə, SMM və Pulsuz Alətlər — Tək Botda!</b>\n\n"
+                    f"📱 <b>Virtual Nömrələr:</b> WhatsApp, Telegram, Instagram, TikTok (20+ ölkə, kod gəlməsə pul 100% geri qayıdır)\n"
+                    f"📈 <b>SMM Xidmətləri:</b> Instagram, TikTok, Telegram, YouTube\n"
+                    f"📧 <b>Temp Mail:</b> Təsdiq kodları üçün {TEMP_MAIL_PRICE} AZN-dən müvəqqəti poçt\n"
+                    f"🛠 <b>Pulsuz Alətlər:</b> Loqosuz TikTok/Reels yükləyici və BIN yoxlayıcı\n\n"
+                    f"💳 Kripto, Telegram Stars və Kartla sürətli ödəniş!\n"
+                    f"👇 <b>İndi qoşul və yoxla:</b>\n{ref_link}"
+                )
+                share_plain = "🚀 Virtual nömrələr (WhatsApp, TG, IG, TikTok), SMM xidmətləri və pulsuz video yükləyici — hamısı tək botda!"
+                if cnt <= 10:
+                    next_info = f"10%-ə qalan: <b>{11 - cnt}</b> dəvət"
+                elif cnt <= 30:
+                    next_info = f"15%-ə qalan: <b>{31 - cnt}</b> dəvət"
+                else:
+                    next_info = "🏆 Maksimum pillədəsiniz"
+                stat_msg = (
+                    f"📊 <b>Sizin Dəvət Statistikanız</b>\n\n"
+                    f"🔗 Linkiniz: <code>{ref_link}</code>\n"
+                    f"👤 Təsdiqlənmiş dəvət: <b>{cnt} nəfər</b>\n"
+                    f"🏆 Cari pilləniz: <b>{pct}%</b> ({next_info})\n"
+                    f"💰 Ümumi qazancınız: <b>{earned:.2f} AZN</b>\n\n"
+                    f"🎁 Hər təsdiqlənmiş dəvət: <b>+{REF_JOIN_BONUS:.2f} AZN</b>\n"
+                    f"💸 Dostlarınızın hər balans artımından: <b>{pct}%</b>\n"
+                    f"<i>Pillələr: 0-10 (5%) | 11-30 (10%) | 31+ (15%)</i>\n\n"
+                    f"👆 <i>Yuxarıdakı hazır mətni kopyalayıb qruplara ata və ya aşağıdakı düymə ilə paylaşa bilərsiniz:</i>"
+                )
+                share_btn_txt = "📤 Qrupa / Dosta Paylaş"
+
+            kb_ref = InlineKeyboardMarkup()
+            kb_ref.row(InlineKeyboardButton(share_btn_txt, url=f"https://t.me/share/url?url={quote(ref_link)}&text={quote(share_plain)}"))
+            await bot.send_message(message.chat.id, promo_msg, parse_mode="HTML", disable_web_page_preview=True)
+            await bot.send_message(message.chat.id, stat_msg, parse_mode="HTML", reply_markup=kb_ref)
             return
         elif txt == t["menu_promo"]:
             user_states[uid] = {"step": "waiting_promo"}
