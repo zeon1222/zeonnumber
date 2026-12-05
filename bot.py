@@ -106,13 +106,15 @@ class _PGConnWrapper:
         return _PGExecContext(self._conn, sql, params)
 
     async def commit(self):
-        pass
+        if self._conn and self._conn.is_in_transaction():
+            await self._conn.execute("COMMIT")
 
     async def rollback(self):
-        try:
-            await self._conn.execute("ROLLBACK")
-        except Exception:
-            pass
+        if self._conn and self._conn.is_in_transaction():
+            try:
+                await self._conn.execute("ROLLBACK")
+            except Exception:
+                pass
 
 class _PGExecContext:
     def __init__(self, conn, sql, params):
@@ -603,14 +605,17 @@ async def send_admin_log(text: str):
 async def check_subscription(user_id: int) -> bool:
     if user_id in ADMIN_IDS:
         return True
-    ch = await get_setting("req_channel", "off")
-    if ch == "off" or not ch:
+    ch = (await get_setting("req_channel", "off")).strip()
+    if ch.lower() == "off" or not ch:
         return True
+    if not ch.startswith("@") and not ch.startswith("-"):
+        ch = "@" + ch
     try:
         member = await bot.get_chat_member(ch, user_id)
         return member.status in ["member", "administrator", "creator"]
-    except Exception:
-        return True
+    except Exception as e:
+        print(f"Kanal yoxlama xətası ({ch}):", e)
+        return False
 
 async def ensure_access(user_id: int, chat_id: int) -> dict | None:
     u = await get_user(user_id)
@@ -817,20 +822,21 @@ async def smm_watcher_loop():
                         pass
                 elif st == "Canceled":
                     async with aiosqlite.connect(DB_PATH) as db:
-                        await db.execute("UPDATE smm_orders SET status = 'Canceled' WHERE order_id = ?", (oid,))
+                        cur = await db.execute("UPDATE smm_orders SET status = 'Canceled' WHERE order_id = ? AND status IN ('Pending', 'In progress', 'Processing')", (oid,))
                         await db.commit()
-                    await update_balance(uid, price)
-                    try:
-                        await bot.send_message(uid, f"❌ SMM Sifariş #{oid} ləğv edildi. {price} AZN balansınıza qaytarıldı.")
-                    except Exception:
-                        pass
+                    if cur.rowcount > 0:
+                        await update_balance(uid, price)
+                        try:
+                            await bot.send_message(uid, f"❌ SMM Sifariş #{oid} ləğv edildi. {price} AZN balansınıza qaytarıldı.")
+                        except Exception:
+                            pass
                 elif st == "Partial":
-                    remains = int(info.get("remains", 0))
+                    remains = int(float(info.get("remains") or 0))
                     refund = round(price * (remains / qty), 2) if qty > 0 else 0.0
                     async with aiosqlite.connect(DB_PATH) as db:
-                        await db.execute("UPDATE smm_orders SET status = 'Partial' WHERE order_id = ?", (oid,))
+                        cur = await db.execute("UPDATE smm_orders SET status = 'Partial' WHERE order_id = ? AND status IN ('Pending', 'In progress', 'Processing')", (oid,))
                         await db.commit()
-                    if refund > 0:
+                    if cur.rowcount > 0 and refund > 0:
                         await update_balance(uid, refund)
                     try:
                         await bot.send_message(uid, f"⚠️ SMM Sifariş #{oid} yarımçıq tamamlandı. Qalan {refund} AZN qaytarıldı.")
@@ -861,14 +867,15 @@ async def cb_smm_check(call):
     remains = res.get("remains", "-")
     if st != old_st:
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE smm_orders SET status = ? WHERE order_id = ?", (st, oid))
+            cur = await db.execute("UPDATE smm_orders SET status = ? WHERE order_id = ? AND status = ?", (st, oid, old_st))
             await db.commit()
-        if st == "Canceled" and old_st in ("Pending", "In progress", "Processing"):
-            await update_balance(uid, price)
-        elif st == "Partial" and old_st in ("Pending", "In progress", "Processing") and str(remains).isdigit():
-            refund = round(price * (int(remains) / qty), 2) if qty > 0 else 0.0
-            if refund > 0:
-                await update_balance(uid, refund)
+        if cur.rowcount > 0:
+            if st == "Canceled" and old_st in ("Pending", "In progress", "Processing"):
+                await update_balance(uid, price)
+            elif st == "Partial" and old_st in ("Pending", "In progress", "Processing") and str(remains).isdigit():
+                refund = round(price * (int(remains) / qty), 2) if qty > 0 else 0.0
+                if refund > 0:
+                    await update_balance(uid, refund)
     await bot.answer_callback_query(call.id, f"📊 Sifariş #{oid}\nStatus: {st}\nQalıq: {remains}", show_alert=True)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("smm_refill_"))
@@ -1878,7 +1885,7 @@ async def cb_adm_users(call):
     text = "👥 <b>İstifadəçilər (Son 50):</b>\n\n"
     for uid, uname, bal, banned in rows:
         st = "🚫" if banned else "✅"
-        text += f"<code>{uid}</code> | @{html.escape(uname or '-')} | {bal} AZN | {st}\n"
+        text += f"<code>{uid}</code> | @{html.escape(uname or '-')} | {round(bal or 0.0, 2)} AZN | {st}\n"
     await bot.send_message(call.message.chat.id, text, parse_mode="HTML")
     await bot.answer_callback_query(call.id)
 
