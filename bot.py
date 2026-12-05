@@ -40,6 +40,10 @@ def _adapt_sql(sql: str) -> str:
         s = re.sub(r"^INSERT\s+OR\s+REPLACE\s+INTO\s+settings\b", "INSERT INTO settings", s, flags=re.IGNORECASE)
         if "ON CONFLICT" not in s.upper():
             s += " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+    elif re.match(r"^INSERT\s+OR\s+REPLACE\s+INTO\s+promocodes\b", s, flags=re.IGNORECASE):
+        s = re.sub(r"^INSERT\s+OR\s+REPLACE\s+INTO\s+promocodes\b", "INSERT INTO promocodes", s, flags=re.IGNORECASE)
+        if "ON CONFLICT" not in s.upper():
+            s += " ON CONFLICT (code) DO UPDATE SET amount = EXCLUDED.amount, uses_left = EXCLUDED.uses_left, expires_at = EXCLUDED.expires_at"
     idx = 0
     out = []
     in_str = False
@@ -60,10 +64,11 @@ def _adapt_sql(sql: str) -> str:
     return "".join(out)
 
 class _PGCursor:
-    def __init__(self, rows=None, rowcount=0):
+    def __init__(self, rows=None, rowcount=0, lastrowid=None):
         self._rows = rows or []
         self._pos = 0
         self.rowcount = rowcount
+        self.lastrowid = lastrowid
 
     async def fetchone(self):
         if self._pos < len(self._rows):
@@ -115,6 +120,10 @@ class _PGExecContext:
         if upper.startswith("SELECT") or upper.startswith("WITH") or "RETURNING" in upper:
             rows = await self._conn.fetch(self._sql, *self._params)
             self._cursor = _PGCursor(rows=rows, rowcount=len(rows))
+        elif upper.startswith("INSERT") and ("INTO TEMP_EMAILS" in upper or "INTO PAYMENTS" in upper):
+            row = await self._conn.fetchrow(self._sql + " RETURNING id", *self._params)
+            lid = row["id"] if row else None
+            self._cursor = _PGCursor(rows=[], rowcount=1, lastrowid=lid)
         else:
             status = await self._conn.execute(self._sql, *self._params)
             rc = 0
