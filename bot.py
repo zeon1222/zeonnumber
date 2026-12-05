@@ -24,7 +24,7 @@ async def get_pg_pool():
         db_url = os.environ.get("DATABASE_URL")
         if not db_url:
             raise RuntimeError("DATABASE_URL environment variable is not set!")
-        _PG_POOL = await asyncpg.create_pool(dsn=db_url, min_size=1, max_size=10)
+        _PG_POOL = await asyncpg.create_pool(dsn=db_url, min_size=1, max_size=10, statement_cache_size=0, max_inactive_connection_lifetime=300)
     return _PG_POOL
 
 def _adapt_sql(sql: str) -> str:
@@ -493,20 +493,26 @@ async def init_db():
         )""")
 
         for alter_sql in [
-            "ALTER TABLE users ADD COLUMN lang TEXT DEFAULT 'az'",
-            "ALTER TABLE users ADD COLUMN accepted_rules INTEGER DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN is_active INTEGER DEFAULT 1",
-            "ALTER TABLE promocodes ADD COLUMN expires_at TEXT DEFAULT NULL",
-            "ALTER TABLE orders ADD COLUMN country_id TEXT DEFAULT '156'",
-            "ALTER TABLE orders ADD COLUMN got_code INTEGER DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN ref_earned REAL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN query_credits INTEGER DEFAULT 1",
-            "ALTER TABLE users ALTER COLUMN balance TYPE DOUBLE PRECISION"
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS lang TEXT DEFAULT 'az'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS accepted_rules INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active INTEGER DEFAULT 1",
+            "ALTER TABLE promocodes ADD COLUMN IF NOT EXISTS expires_at TEXT DEFAULT NULL",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS country_id TEXT DEFAULT '156'",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS got_code INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_earned REAL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS query_credits INTEGER DEFAULT 1"
         ]:
             try:
                 await db.execute(alter_sql)
             except Exception:
                 pass
+        try:
+            async with db.execute("SELECT data_type FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'balance'") as cur:
+                col_row = await cur.fetchone()
+            if col_row and col_row[0].lower() != "double precision":
+                await db.execute("ALTER TABLE users ALTER COLUMN balance TYPE DOUBLE PRECISION")
+        except Exception:
+            pass
 
         await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('card_number', '4169 7388 0000 0000')")
         await db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('req_channel', 'off')")
