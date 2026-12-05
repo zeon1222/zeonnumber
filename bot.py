@@ -36,6 +36,10 @@ def _adapt_sql(sql: str) -> str:
         s = re.sub(r"^INSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", s, flags=re.IGNORECASE)
         if "ON CONFLICT" not in s.upper():
             s += " ON CONFLICT DO NOTHING"
+    elif re.match(r"^INSERT\s+OR\s+REPLACE\s+INTO\s+settings\b", s, flags=re.IGNORECASE):
+        s = re.sub(r"^INSERT\s+OR\s+REPLACE\s+INTO\s+settings\b", "INSERT INTO settings", s, flags=re.IGNORECASE)
+        if "ON CONFLICT" not in s.upper():
+            s += " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
     idx = 0
     out = []
     in_str = False
