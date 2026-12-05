@@ -8,6 +8,7 @@ if os.path.exists(".env"):
                 os.environ.setdefault(_k.strip(), _v.strip())
 
 import asyncio
+import math
 import html
 import json
 import logging
@@ -495,6 +496,7 @@ async def init_db():
             "ALTER TABLE users ADD COLUMN is_active INTEGER DEFAULT 1",
             "ALTER TABLE promocodes ADD COLUMN expires_at TEXT DEFAULT NULL",
             "ALTER TABLE orders ADD COLUMN country_id TEXT DEFAULT '156'",
+            "ALTER TABLE orders ADD COLUMN got_code INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN ref_earned REAL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN query_credits INTEGER DEFAULT 1",
             "ALTER TABLE users ALTER COLUMN balance TYPE DOUBLE PRECISION"
@@ -1031,7 +1033,7 @@ async def cb_qpack_buy(call):
         return
     qty, price = QUERY_PACKS[pack_key]
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?", (price, uid, price))
+        cur = await db.execute("UPDATE users SET balance = ROUND((balance - ?)::numeric, 2)::double precision WHERE user_id = ? AND balance >= ?", (price, uid, price))
         if cur.rowcount == 0:
             await bot.answer_callback_query(call.id, f"❌ Balans kifayət deyil! Lazım: {price} AZN", show_alert=True)
             return
@@ -1359,9 +1361,18 @@ async def cb_pay_crypto_check(call):
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         try:
             async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute("INSERT INTO paid_invoices (invoice_id, user_id, amount, method, created_at) VALUES (?, ?, ?, 'cryptobot', ?)", (f"crypto_{inv_id}", uid, amt, now_str))
-                await db.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amt, uid))
-                await db.commit()
+                await db.execute("BEGIN")
+                try:
+                    cur = await db.execute("INSERT OR IGNORE INTO paid_invoices (invoice_id, user_id, amount, method, created_at) VALUES (?, ?, ?, 'cryptobot', ?)", (f"crypto_{inv_id}", uid, amt, now_str))
+                    if cur.rowcount == 0:
+                        await db.rollback()
+                        await bot.answer_callback_query(call.id, "✅ Bu ödəniş artıq balansa əlavə edilib.", show_alert=True)
+                        return
+                    await db.execute("UPDATE users SET balance = ROUND((balance + ?)::numeric, 2)::double precision WHERE user_id = ?", (amt, uid))
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
+                    raise
         except Exception:
             await bot.answer_callback_query(call.id, "✅ Bu ödəniş artıq balansa əlavə edilib.", show_alert=True)
             return
@@ -1441,14 +1452,20 @@ async def successful_payment_handler(message):
         charge_id = message.successful_payment.telegram_payment_charge_id
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute(
-                "INSERT OR IGNORE INTO paid_invoices (invoice_id, user_id, amount, method, created_at) VALUES (?, ?, ?, 'stars', ?)",
-                (charge_id, uid, amt, now_str)
-            )
-            await db.commit()
-            if cur.rowcount == 0:
+            await db.execute("BEGIN")
+            try:
+                cur = await db.execute(
+                    "INSERT OR IGNORE INTO paid_invoices (invoice_id, user_id, amount, method, created_at) VALUES (?, ?, ?, 'stars', ?)",
+                    (charge_id, uid, amt, now_str)
+                )
+                if cur.rowcount == 0:
+                    await db.rollback()
+                    return
+                await db.execute("UPDATE users SET balance = ROUND((balance + ?)::numeric, 2)::double precision WHERE user_id = ?", (amt, uid))
+                await db.commit()
+            except Exception:
+                await db.rollback()
                 return
-        await update_balance(uid, amt)
         if "give_ref_deposit_bonus" in globals():
             await give_ref_deposit_bonus(uid, amt)
         await bot.send_message(message.chat.id, f"✅ <b>Telegram Stars Ödənişi Uğurlu!</b>\n💰 Balansınıza <b>+{amt} AZN</b> əlavə edildi.", parse_mode="HTML")
@@ -1727,7 +1744,7 @@ async def cb_confirm_country(call):
         if count == 0:
             raise ValueError("No stock")
         cost_azn = round(raw_cost * USD_TO_AZN, 2)
-        sell_price = round(cost_azn * MARGIN, 2)
+        sell_price = round((raw_cost * USD_TO_AZN) * MARGIN, 2)
     except Exception:
         kb = InlineKeyboardMarkup()
         kb.row(InlineKeyboardButton(t["notify_stock"], callback_data=f"notify_{scode}_{cid}"))
@@ -1783,7 +1800,7 @@ async def cb_buy_number(call):
         return
 
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?", (price, uid, price))
+        cur = await db.execute("UPDATE users SET balance = ROUND((balance - ?)::numeric, 2)::double precision WHERE user_id = ? AND balance >= ?", (price, uid, price))
         if cur.rowcount == 0:
             await bot.answer_callback_query(call.id, "❌ Balans kifayət deyil!", show_alert=True)
             return
@@ -1791,7 +1808,7 @@ async def cb_buy_number(call):
 
     res = await grizzly_request({"action": "getNumber", "service": scode, "country": cid}, retries=0)
     if res.startswith("ACCESS_NUMBER"):
-        _, act_id, phone = res.split(":")
+        _, act_id, phone = res.split(":", 2)
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute(
@@ -1838,9 +1855,9 @@ async def wait_for_sms(uid: int, act_id: str, phone: str, price: float, scode: s
 
         res = await grizzly_request({"action": "getStatus", "id": act_id}, retries=1)
         if res.startswith("STATUS_OK"):
-            code = res.split(":")[1]
+            code = res.split(":", 1)[1]
             async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute("UPDATE orders SET status = 'DONE' WHERE activation_id = ?", (act_id,))
+                await db.execute("UPDATE orders SET status = 'DONE', got_code = 1 WHERE activation_id = ?", (act_id,))
                 await db.commit()
             kb = InlineKeyboardMarkup()
             kb.row(InlineKeyboardButton("🔄 Yeni kod istə", callback_data=f"newcode_{act_id}"))
@@ -1850,15 +1867,23 @@ async def wait_for_sms(uid: int, act_id: str, phone: str, price: float, scode: s
                 pass
             await send_otp_channel_log(scode, cid, phone, code)
             return
-        elif res == "STATUS_CANCEL":
+        elif res in ("STATUS_CANCEL", "NO_ACTIVATION", "BAD_STATUS"):
             break
 
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT status FROM orders WHERE activation_id = ?", (act_id,)) as cur:
+        async with db.execute("SELECT status, COALESCE(got_code, 0) FROM orders WHERE activation_id = ?", (act_id,)) as cur:
             row = await cur.fetchone()
         if row and row[0] == "WAITING":
+            if row[1] == 1:
+                await db.execute("UPDATE orders SET status = 'DONE' WHERE activation_id = ? AND status = 'WAITING'", (act_id,))
+                await db.commit()
+                try:
+                    await bot.send_message(uid, f"⌛ Yeni kod üçün vaxt bitdi: <code>+{phone}</code> tamamlandı.", parse_mode="HTML")
+                except Exception:
+                    pass
+                return
             await grizzly_request({"action": "setStatus", "id": act_id, "status": "8"})
-            cur = await db.execute("UPDATE orders SET status = 'CANCELLED' WHERE activation_id = ? AND status = 'WAITING'", (act_id,))
+            cur = await db.execute("UPDATE orders SET status = 'CANCELLED' WHERE activation_id = ? AND status = 'WAITING' AND COALESCE(got_code, 0) = 0", (act_id,))
             if cur.rowcount == 0:
                 return
             await db.commit()
@@ -1898,12 +1923,15 @@ async def cb_cancel(call):
         await bot.answer_callback_query(call.id, "⏳ Gözləyin...")
         return
     async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT user_id, price, status, phone FROM orders WHERE activation_id = ?", (act_id,)) as cur:
+        async with db.execute("SELECT user_id, price, status, phone, COALESCE(got_code, 0) FROM orders WHERE activation_id = ?", (act_id,)) as cur:
             row = await cur.fetchone()
         if not row or row[0] != call.from_user.id or row[2] != "WAITING":
             await bot.answer_callback_query(call.id, "❌ Aktiv deyil.", show_alert=True)
             return
-    uid, price, _, phone = row
+    uid, price, _, phone, got_code = row
+    if got_code == 1:
+        await bot.answer_callback_query(call.id, "📩 Artıq SMS kod gəlib, ləğv etmək mümkün deyil!", show_alert=True)
+        return
     res = await grizzly_request({"action": "setStatus", "id": act_id, "status": "8"})
     if "EARLY_CANCEL_DENIED" in res:
         await bot.answer_callback_query(call.id, "⏳ Nömrə yeni alınıb. 2 dəqiqə sonra ləğv edə bilərsiniz.", show_alert=True)
@@ -2015,21 +2043,34 @@ async def cb_pay_decision(call):
             uid, amount = await c2.fetchone()
         await db.commit()
 
-    await bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
     if decision == "ok":
         await update_balance(uid, amount)
+        try:
+            await bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
         await bot.answer_callback_query(call.id, "✅ Təsdiqləndi!")
         await bot.send_message(call.message.chat.id, f"✅ Ödəniş #{pay_id} təsdiqləndi ({uid} -> +{amount} AZN).")
-        await bot.send_message(uid, f"🎉 Ödənişiniz təsdiqləndi! Balansınıza <b>{amount} AZN</b> əlavə edildi.", parse_mode="HTML")
+        try:
+            await bot.send_message(uid, f"🎉 Ödənişiniz təsdiqləndi! Balansınıza <b>{amount} AZN</b> əlavə edildi.", parse_mode="HTML")
+        except Exception:
+            pass
 
         await give_ref_deposit_bonus(uid, amount)
     else:
+        try:
+            await bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
+        except Exception:
+            pass
         await bot.answer_callback_query(call.id, "❌ Rədd edildi!")
         await bot.send_message(call.message.chat.id, f"❌ Ödəniş #{pay_id} rədd edildi.")
-        await bot.send_message(uid, "❌ Ödənişiniz rədd edildi.")
+        try:
+            await bot.send_message(uid, "❌ Ödənişiniz rədd edildi.")
+        except Exception:
+            pass
 
 # ================= MESAJ VƏ ALT MENYU HANDLER-İ =================
-@bot.message_handler(content_types=["text", "photo"])
+@bot.message_handler(content_types=["text", "photo", "document"])
 async def handle_messages(message):
     uid = message.from_user.id
     u = await ensure_access(uid, message.chat.id)
@@ -2327,7 +2368,7 @@ async def handle_messages(message):
     elif step == "waiting_amount" and message.content_type == "text":
         try:
             amount = float(message.text.replace(",", "."))
-            if amount < MIN_DEPOSIT or state["today_dep"] + amount > DAILY_DEPOSIT_LIMIT:
+            if not math.isfinite(amount) or amount < MIN_DEPOSIT or state["today_dep"] + amount > DAILY_DEPOSIT_LIMIT:
                 await bot.send_message(message.chat.id, f"❌ Məbləğ {MIN_DEPOSIT} AZN-dən az və ya günlük limitdən çox ola bilməz.")
                 return
             user_states[uid] = {"step": "waiting_proof", "amount": amount}
@@ -2351,6 +2392,8 @@ async def handle_messages(message):
             try:
                 if message.content_type == "photo":
                     await bot.send_photo(adm, message.photo[-1].file_id, caption=cap, parse_mode="HTML", reply_markup=kb)
+                elif message.content_type == "document":
+                    await bot.send_document(adm, message.document.file_id, caption=cap, parse_mode="HTML", reply_markup=kb)
                 else:
                     await bot.send_message(adm, cap + f"\n🕒 <code>{html.escape(message.text or '')}</code>", parse_mode="HTML", reply_markup=kb)
             except Exception:
@@ -2387,7 +2430,8 @@ async def handle_messages(message):
                 pcode, pamt, puses, pdays = txt.split()
                 exp = datetime.fromtimestamp(datetime.now().timestamp() + int(pdays) * 86400).strftime("%Y-%m-%d %H:%M:%S")
                 async with aiosqlite.connect(DB_PATH) as db:
-                    await db.execute("INSERT OR REPLACE INTO promocodes (code, amount, uses_left, expires_at) VALUES (?, ?, ?, ?)", (pcode.upper(), float(pamt), int(puses), exp))
+                    if not math.isfinite(float(pamt)) or float(pamt) <= 0: raise ValueError("NaN")
+                await db.execute("INSERT OR REPLACE INTO promocodes (code, amount, uses_left, expires_at) VALUES (?, ?, ?, ?)", (pcode.upper(), float(pamt), int(puses), exp))
                     await db.commit()
                 await bot.send_message(uid, f"✅ Promokod: <code>{pcode.upper()}</code>", parse_mode="HTML")
             except Exception:
@@ -2409,6 +2453,7 @@ async def handle_messages(message):
             try:
                 t_uid, amt = txt.split()
                 amt = float(amt) * (-1 if step == "adm_subbal" else 1)
+                if not math.isfinite(amt): raise ValueError("NaN")
                 await update_balance(int(t_uid), amt)
                 await bot.send_message(uid, "✅ Balans yeniləndi.")
             except Exception:
