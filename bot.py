@@ -496,7 +496,8 @@ async def init_db():
             "ALTER TABLE promocodes ADD COLUMN expires_at TEXT DEFAULT NULL",
             "ALTER TABLE orders ADD COLUMN country_id TEXT DEFAULT '156'",
             "ALTER TABLE users ADD COLUMN ref_earned REAL DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN query_credits INTEGER DEFAULT 1"
+            "ALTER TABLE users ADD COLUMN query_credits INTEGER DEFAULT 1",
+            "ALTER TABLE users ALTER COLUMN balance TYPE DOUBLE PRECISION"
         ]:
             try:
                 await db.execute(alter_sql)
@@ -629,9 +630,10 @@ async def ensure_access(user_id: int, chat_id: int) -> dict | None:
         await bot.send_message(chat_id, t["rules_title"], parse_mode="HTML", reply_markup=kb)
         return None
     if not await check_subscription(user_id):
-        ch = await get_setting("req_channel")
+        ch = (await get_setting("req_channel", "")).strip()
         kb = InlineKeyboardMarkup()
-        kb.row(InlineKeyboardButton(t["sub_btn"], url=f"https://t.me/{ch.lstrip('@')}"))
+        if ch and not ch.startswith("-"):
+            kb.row(InlineKeyboardButton(t["sub_btn"], url=f"https://t.me/{ch.lstrip('@')}"))
         kb.row(InlineKeyboardButton(t["sub_check"], callback_data="check_sub"))
         await bot.send_message(chat_id, t["sub_req"], reply_markup=kb)
         return None
@@ -848,6 +850,9 @@ async def smm_watcher_loop():
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("smm_check_"))
 async def cb_smm_check(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     if is_rate_limited(call.from_user.id, "smm_chk", 3.0):
         await bot.answer_callback_query(call.id, "⏳ Zəhmət olmasa 3 saniyə gözləyin...")
         return
@@ -880,6 +885,9 @@ async def cb_smm_check(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("smm_refill_"))
 async def cb_smm_refill(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     oid = int(call.data.split("_")[2])
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT user_id FROM smm_orders WHERE order_id = ?", (oid,)) as cur:
@@ -896,6 +904,9 @@ async def cb_smm_refill(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("smm_cancel_"))
 async def cb_smm_cancel(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     oid = int(call.data.split("_")[2])
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT user_id FROM smm_orders WHERE order_id = ?", (oid,)) as cur:
@@ -1049,6 +1060,9 @@ async def cb_tool_video(call):
 
 @bot.callback_query_handler(func=lambda call: call.data in ("dl_vid", "dl_mp3"))
 async def cb_dl_media(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     uid = call.from_user.id
     if is_rate_limited(uid, "dl_media", 4.0):
         await bot.answer_callback_query(call.id, "⏳ Zəhmət olmasa 4 saniyə gözləyin...")
@@ -1118,16 +1132,21 @@ async def cb_tmail_create(call):
     if not await ensure_access(call.from_user.id, call.message.chat.id):
         return
     uid = call.from_user.id
-    u = await get_user(uid)
-    if u["balance"] < TEMP_MAIL_PRICE:
-        await bot.answer_callback_query(call.id, f"❌ Balans kifayət deyil! Qiymət: {TEMP_MAIL_PRICE} AZN", show_alert=True)
-        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "UPDATE users SET balance = ROUND((balance - ?)::numeric, 2)::double precision WHERE user_id = ? AND balance >= ?",
+            (TEMP_MAIL_PRICE, uid, TEMP_MAIL_PRICE)
+        )
+        if cur.rowcount == 0:
+            await bot.answer_callback_query(call.id, f"❌ Balans kifayət deyil! Qiymət: {TEMP_MAIL_PRICE} AZN", show_alert=True)
+            return
+        await db.commit()
     await bot.answer_callback_query(call.id, "⏳ E-poçt yaradılır...")
     email, token = await mailtm_create()
     if not email or not token:
+        await update_balance(uid, TEMP_MAIL_PRICE)
         await bot.send_message(call.message.chat.id, "❌ Xidmət müvəqqəti əlçatan deyil. Bir az sonra yoxlayın.")
         return
-    await update_balance(uid, -TEMP_MAIL_PRICE)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
@@ -1148,6 +1167,9 @@ async def cb_tmail_create(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("tmail_check_"))
 async def cb_tmail_check(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     if is_rate_limited(call.from_user.id, "tmail_chk", 3.0):
         await bot.answer_callback_query(call.id, "⏳ Zəhmət olmasa 3 saniyə gözləyin...")
         return
@@ -1171,6 +1193,9 @@ async def cb_tmail_check(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("tmail_del_"))
 async def cb_tmail_del(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     mail_id = int(call.data.split("_")[2])
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM temp_emails WHERE id = ? AND user_id = ?", (mail_id, call.from_user.id))
@@ -1257,6 +1282,9 @@ async def cryptobot_check_invoice(invoice_id: int):
 
 @bot.callback_query_handler(func=lambda call: call.data == "pay_menu_card")
 async def cb_pay_card_menu(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     uid = call.from_user.id
     today = datetime.now().strftime("%Y-%m-%d")
     async with aiosqlite.connect(DB_PATH) as db:
@@ -1271,6 +1299,9 @@ async def cb_pay_card_menu(call):
 
 @bot.callback_query_handler(func=lambda call: call.data == "pay_menu_crypto")
 async def cb_pay_crypto_menu(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     kb = InlineKeyboardMarkup()
     kb.row(
         InlineKeyboardButton("💎 3 AZN", callback_data="pcrypto_3"),
@@ -1284,6 +1315,9 @@ async def cb_pay_crypto_menu(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("pcrypto_"))
 async def cb_pay_crypto_create(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     amt = float(call.data.split("_")[1])
     await bot.answer_callback_query(call.id, "⏳ Faktura yaradılır...")
     inv = await cryptobot_create_invoice(amt)
@@ -1302,6 +1336,9 @@ async def cb_pay_crypto_create(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("ccheck_"))
 async def cb_pay_crypto_check(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     if is_rate_limited(call.from_user.id, "ccheck", 3.0):
         await bot.answer_callback_query(call.id, "⏳ Zəhmət olmasa 3 saniyə gözləyin...")
         return
@@ -1336,6 +1373,9 @@ async def cb_pay_crypto_check(call):
 
 @bot.callback_query_handler(func=lambda call: call.data == "pay_menu_stars")
 async def cb_pay_stars_menu(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     kb = InlineKeyboardMarkup()
     kb.row(
         InlineKeyboardButton(f"⭐️ 3 AZN ({3*STARS_PER_AZN} ⭐️)", callback_data="pstars_3"),
@@ -1349,6 +1389,9 @@ async def cb_pay_stars_menu(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("pstars_"))
 async def cb_pay_stars_send(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     amt = int(call.data.split("_")[1])
     stars = amt * STARS_PER_AZN
     await bot.answer_callback_query(call.id)
@@ -1599,14 +1642,22 @@ async def cb_accept_rules(call):
 async def cb_check_sub(call):
     uid = call.from_user.id
     if await check_subscription(uid):
-        u = await get_user(uid)
         await bot.answer_callback_query(call.id, "✅")
-        await bot.send_message(call.message.chat.id, TEXTS[u["lang"]]["welcome"].format(name=html.escape(call.from_user.first_name or "User"), uid=uid), parse_mode="HTML", reply_markup=main_reply_menu(uid, u["lang"]))
+        try:
+            await bot.delete_message(call.message.chat.id, call.message.message_id)
+        except Exception:
+            pass
+        u = await ensure_access(uid, call.message.chat.id)
+        if u:
+            await bot.send_message(call.message.chat.id, TEXTS[u["lang"]]["welcome"].format(name=html.escape(call.from_user.first_name or "User"), uid=uid), parse_mode="HTML", reply_markup=main_reply_menu(uid, u["lang"]))
     else:
-        await bot.answer_callback_query(call.id, "❌", show_alert=True)
+        await bot.answer_callback_query(call.id, "❌ Hələ kanala abunə olmamısınız!", show_alert=True)
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("setlang_"))
 async def cb_set_lang(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     lang = call.data.split("_")[1]
     uid = call.from_user.id
     async with aiosqlite.connect(DB_PATH) as db:
@@ -1696,6 +1747,9 @@ async def cb_confirm_country(call):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("notify_"))
 async def cb_notify_stock(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     u = await get_user(call.from_user.id)
     _, scode, cid = call.data.split("_")
     async with aiosqlite.connect(DB_PATH) as db:
@@ -1790,7 +1844,10 @@ async def wait_for_sms(uid: int, act_id: str, phone: str, price: float, scode: s
                 await db.commit()
             kb = InlineKeyboardMarkup()
             kb.row(InlineKeyboardButton("🔄 Yeni kod istə", callback_data=f"newcode_{act_id}"))
-            await bot.send_message(uid, f"📩 <b>SMS Kod:</b> <code>{code}</code>\n📞 <code>+{phone}</code>", parse_mode="HTML", reply_markup=kb)
+            try:
+                await bot.send_message(uid, f"📩 <b>SMS Kod:</b> <code>{code}</code>\n📞 <code>+{phone}</code>", parse_mode="HTML", reply_markup=kb)
+            except Exception:
+                pass
             await send_otp_channel_log(scode, cid, phone, code)
             return
         elif res == "STATUS_CANCEL":
@@ -1806,10 +1863,16 @@ async def wait_for_sms(uid: int, act_id: str, phone: str, price: float, scode: s
                 return
             await db.commit()
             await update_balance(uid, price)
-            await bot.send_message(uid, f"⌛ Vaxt bitdi: <code>+{phone}</code> ləğv edildi, {price} AZN qaytarıldı.", parse_mode="HTML")
+            try:
+                await bot.send_message(uid, f"⌛ Vaxt bitdi: <code>+{phone}</code> ləğv edildi, {price} AZN qaytarıldı.", parse_mode="HTML")
+            except Exception:
+                pass
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("newcode_"))
 async def cb_new_code(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
     act_id = call.data.split("_")[1]
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT user_id, phone, price, status, service, country_id FROM orders WHERE activation_id = ?", (act_id,)) as cur:
@@ -1831,19 +1894,34 @@ async def cb_new_code(call):
 @bot.callback_query_handler(func=lambda call: call.data.startswith("cancel_"))
 async def cb_cancel(call):
     act_id = call.data.split("_")[1]
+    if is_rate_limited(call.from_user.id, f"cancel_{act_id}", 3.0):
+        await bot.answer_callback_query(call.id, "⏳ Gözləyin...")
+        return
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT user_id, price, status, phone FROM orders WHERE activation_id = ?", (act_id,)) as cur:
             row = await cur.fetchone()
-        if not row or row[2] != "WAITING":
+        if not row or row[0] != call.from_user.id or row[2] != "WAITING":
             await bot.answer_callback_query(call.id, "❌ Aktiv deyil.", show_alert=True)
             return
-        uid, price, _, phone = row
+    uid, price, _, phone = row
+    res = await grizzly_request({"action": "setStatus", "id": act_id, "status": "8"})
+    if "EARLY_CANCEL_DENIED" in res:
+        await bot.answer_callback_query(call.id, "⏳ Nömrə yeni alınıb. 2 dəqiqə sonra ləğv edə bilərsiniz.", show_alert=True)
+        return
+    if "BAD_STATUS" in res or "ERROR" in res:
+        st_res = await grizzly_request({"action": "getStatus", "id": act_id})
+        if st_res.startswith("STATUS_OK"):
+            await bot.answer_callback_query(call.id, "📩 Artıq SMS kod gəlib, ləğv etmək mümkün deyil!", show_alert=True)
+            return
+        if "ERROR" in res:
+            await bot.answer_callback_query(call.id, "⚠️ API cavab vermədi, bir neçə saniyə sonra yenidən yoxlayın.", show_alert=True)
+            return
+    async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("UPDATE orders SET status = 'CANCELLED' WHERE activation_id = ? AND status = 'WAITING'", (act_id,))
         if cur.rowcount == 0:
             await bot.answer_callback_query(call.id, "❌ Artıq ləğv edilib və ya tamamlanıb.", show_alert=True)
             return
         await db.commit()
-    await grizzly_request({"action": "setStatus", "id": act_id, "status": "8"})
     await update_balance(uid, price)
     await safe_edit(f"❌ Ləğv edildi. {price} AZN qaytarıldı.", call.message.chat.id, call.message.message_id)
 
@@ -1944,15 +2022,7 @@ async def cb_pay_decision(call):
         await bot.send_message(call.message.chat.id, f"✅ Ödəniş #{pay_id} təsdiqləndi ({uid} -> +{amount} AZN).")
         await bot.send_message(uid, f"🎉 Ödənişiniz təsdiqləndi! Balansınıza <b>{amount} AZN</b> əlavə edildi.", parse_mode="HTML")
 
-        u = await get_user(uid)
-        if u["referrer_id"]:
-            bonus = round(amount * REF_BONUS_PERCENT, 2)
-            if bonus > 0:
-                await update_balance(u["referrer_id"], bonus)
-                try:
-                    await bot.send_message(u["referrer_id"], f"🎁 Referal bonusu: <b>+{bonus} AZN</b>!", parse_mode="HTML")
-                except Exception:
-                    pass
+        await give_ref_deposit_bonus(uid, amount)
     else:
         await bot.answer_callback_query(call.id, "❌ Rədd edildi!")
         await bot.send_message(call.message.chat.id, f"❌ Ödəniş #{pay_id} rədd edildi.")
@@ -2172,9 +2242,15 @@ async def handle_messages(message):
         total_cost = round(state["cost_azn_1k"] * (qty / 1000.0), 2)
         if total_price < 0.01:
             total_price = 0.01
-        if u["balance"] < total_price:
-            await bot.send_message(message.chat.id, f"❌ Balans kifayət deyil! Lazım olan məbləğ: {total_price} AZN")
-            return
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                "UPDATE users SET balance = ROUND((balance - ?)::numeric, 2)::double precision WHERE user_id = ? AND balance >= ?",
+                (total_price, uid, total_price)
+            )
+            if cur.rowcount == 0:
+                await bot.send_message(message.chat.id, f"❌ Balans kifayət deyil! Lazım olan məbləğ: {total_price} AZN")
+                return
+            await db.commit()
         res = await peakerr_request({
             "action": "add",
             "service": state["sid"],
@@ -2183,7 +2259,6 @@ async def handle_messages(message):
         })
         if isinstance(res, dict) and "order" in res:
             oid = int(res["order"])
-            await update_balance(uid, -total_price)
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute(
@@ -2198,6 +2273,7 @@ async def handle_messages(message):
             )
             await bot.send_message(message.chat.id, f"✅ <b>SMM Sifariş Qəbul Edildi!</b>\n🆔 Sifariş ID: <code>#{oid}</code>\n💵 Çıxılan məbləğ: <b>{total_price} AZN</b>", parse_mode="HTML", reply_markup=kb_smm)
         else:
+            await update_balance(uid, total_price)
             err = res.get("error", "Naməlum xəta") if isinstance(res, dict) else "API xətası"
             await bot.send_message(message.chat.id, f"❌ Xəta: {err}")
         return
@@ -2303,7 +2379,7 @@ async def handle_messages(message):
                         o_cnt, o_sum = await cur.fetchone()
                     async with db.execute("SELECT SUM(amount) FROM payments WHERE user_id = ? AND status = 'APPROVED'", (t_uid,)) as cur:
                         p_sum = (await cur.fetchone())[0] or 0.0
-                await bot.send_message(uid, f"🔍 <b>İstifadəçi:</b> <code>{t_uid}</code> (@{html.escape(u_row[0] or '-')})\n💰 Balans: {u_row[1]} AZN | Ban: {u_row[2]}\n💳 Depozit: {round(p_sum,2)} AZN\n🛒 Sifariş: {o_cnt or 0} ({round(o_sum or 0.0, 2)} AZN)", parse_mode="HTML")
+                await bot.send_message(uid, f"🔍 <b>İstifadəçi:</b> <code>{t_uid}</code> (@{html.escape(u_row[0] or '-')})\n💰 Balans: {round(u_row[1] or 0.0, 2)} AZN | Ban: {u_row[2]}\n💳 Depozit: {round(p_sum,2)} AZN\n🛒 Sifariş: {o_cnt or 0} ({round(o_sum or 0.0, 2)} AZN)", parse_mode="HTML")
             except Exception:
                 await bot.send_message(uid, "❌ Düzgün ID yazın.")
         elif step == "adm_promo":
