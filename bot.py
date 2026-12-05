@@ -1473,7 +1473,7 @@ async def cmd_repeat_order(message):
     async with aiosqlite.connect(DB_PATH) as db:
         try:
             async with db.execute(
-                "SELECT service, country_id, price FROM orders WHERE user_id = ? ORDER BY rowid DESC LIMIT 1",
+                "SELECT service, country_id, price FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 1",
                 (uid,)
             ) as cur:
                 row = await cur.fetchone()
@@ -2021,9 +2021,9 @@ async def handle_messages(message):
         elif txt == t["menu_hist"]:
             user_states.pop(uid, None)
             async with aiosqlite.connect(DB_PATH) as db:
-                async with db.execute("SELECT service, phone, price, status FROM orders WHERE user_id = ? ORDER BY rowid DESC LIMIT 5", (uid,)) as cur:
+                async with db.execute("SELECT service, phone, price, status FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 5", (uid,)) as cur:
                     num_rows = await cur.fetchall()
-                async with db.execute("SELECT order_id, service_name, quantity, price, status FROM smm_orders WHERE user_id = ? ORDER BY rowid DESC LIMIT 5", (uid,)) as cur:
+                async with db.execute("SELECT order_id, service_name, quantity, price, status FROM smm_orders WHERE user_id = ? ORDER BY id DESC LIMIT 5", (uid,)) as cur:
                     smm_rows = await cur.fetchall()
             if not num_rows and not smm_rows:
                 await bot.send_message(message.chat.id, "📜 Tarixçə boşdur.")
