@@ -1016,6 +1016,12 @@ async def cb_qpack_buy(call):
     await bot.answer_callback_query(call.id, f"✅ +{qty} istək əlavə edildi!", show_alert=True)
     await cb_tool_query(call)
 
+async def get_user_lang(uid):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT lang FROM users WHERE user_id = ?", (uid,))
+        row = await cur.fetchone()
+        return row[0] if row and row[0] in TEXTS else "az"
+
 @bot.callback_query_handler(func=lambda call: call.data == "tool_video")
 async def cb_tool_video(call):
     if not await ensure_access(call.from_user.id, call.message.chat.id):
