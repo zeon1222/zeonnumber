@@ -1,0 +1,5 @@
+pyTelegramBotAPI
+aiohttp
+asyncpg
+yt-dlp
+python-dotenv
