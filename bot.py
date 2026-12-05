@@ -379,7 +379,7 @@ async def safe_edit(text, chat_id, msg_id, **kwargs):
 # ================= VERİLƏNLƏR BAZASI (AIOSQLITE + WAL) =================
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("PRAGMA journal_mode=WAL;")
+        # await db.execute("PRAGMA journal_mode=WAL;")
         await db.execute("""
         CREATE TABLE IF NOT EXISTS users (
             user_id INTEGER PRIMARY KEY,
