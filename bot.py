@@ -1816,11 +1816,24 @@ async def cb_notify_stock(call):
         await db.commit()
     await bot.answer_callback_query(call.id, TEXTS[u["lang"]]["stock_subscribed"], show_alert=True)
 
+_ACTIVE_BUY_USERS = set()
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith("confirm_"))
 async def cb_buy_number(call):
-    if is_rate_limited(call.from_user.id, "buy_num", 3.0):
-        await bot.answer_callback_query(call.id, "⏳ Zəhmət olmasa 3 saniyə gözləyin...")
+    uid = call.from_user.id
+    if uid in _ACTIVE_BUY_USERS:
+        await bot.answer_callback_query(call.id, "⏳ Gözləyin, nömrə axtarılır...", show_alert=True)
         return
+    if is_rate_limited(uid, "buy_num", 5.0):
+        await bot.answer_callback_query(call.id, "⏳ Zəhmət olmasa 5 saniyə gözləyin...")
+        return
+    _ACTIVE_BUY_USERS.add(uid)
+    try:
+        await _cb_buy_number_impl(call)
+    finally:
+        _ACTIVE_BUY_USERS.discard(uid)
+
+async def _cb_buy_number_impl(call):
     uid = call.from_user.id
     u = await ensure_access(uid, call.message.chat.id)
     if not u:
@@ -1848,7 +1861,13 @@ async def cb_buy_number(call):
             return
         await db.commit()
 
-    res = await grizzly_request({"action": "getNumber", "service": scode, "country": cid}, retries=0)
+    res = ""
+    for _try in range(3):
+        res = await grizzly_request({"action": "getNumber", "service": scode, "country": cid}, retries=0)
+        if "NO_NUMBERS" not in res:
+            break
+        if _try < 2:
+            await asyncio.sleep(0.5)
     if res.startswith("ACCESS_NUMBER"):
         _, act_id, phone = res.split(":", 2)
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -2075,7 +2094,13 @@ async def cb_swap(call):
                 return
             await db.commit()
 
-        new_res = await grizzly_request({"action": "getNumber", "service": scode, "country": cid}, retries=0)
+        new_res = ""
+        for _try in range(3):
+            new_res = await grizzly_request({"action": "getNumber", "service": scode, "country": cid}, retries=0)
+            if "NO_NUMBERS" not in new_res:
+                break
+            if _try < 2:
+                await asyncio.sleep(0.5)
         _LAST_SWAP_AT[uid] = asyncio.get_running_loop().time()
         if new_res.startswith("ACCESS_NUMBER"):
             _, new_act_id, new_phone = new_res.split(":", 2)
