@@ -757,6 +757,19 @@ async def get_grizzly_balance() -> float | None:
             return None
     return None
 
+import time as _oos_time
+_OOS_CACHE = {}
+
+def is_oos(scode: str, cid: str) -> bool:
+    exp = _OOS_CACHE.get(f"{scode}_{cid}", 0)
+    if exp > _oos_time.time():
+        return True
+    _OOS_CACHE.pop(f"{scode}_{cid}", None)
+    return False
+
+def mark_oos(scode: str, cid: str, ttl: int = 3600):
+    _OOS_CACHE[f"{scode}_{cid}"] = _oos_time.time() + ttl
+
 async def get_service_prices(service: str) -> dict:
     text = await grizzly_request({"action": "getPrices", "service": service})
     try:
@@ -1756,7 +1769,7 @@ async def cb_countries(call):
         try:
             info = prices_data[cid][scode]
             raw_cost = float(info["cost"])
-            count = int(info["count"])
+            count = 0 if is_oos(scode, cid) else int(info["count"])
             if count > 0:
                 sell_price = round((raw_cost * USD_TO_AZN) * MARGIN, 2)
                 btn_text = f"{cname} | {sell_price} AZN ({count})"
@@ -1782,7 +1795,7 @@ async def cb_confirm_country(call):
     try:
         info = prices_data[cid][scode]
         raw_cost = float(info["cost"])
-        count = int(info["count"])
+        count = 0 if is_oos(scode, cid) else int(info["count"])
         if count == 0:
             raise ValueError("No stock")
         cost_azn = round(raw_cost * USD_TO_AZN, 2)
@@ -1906,6 +1919,7 @@ async def _cb_buy_number_impl(call):
             except Exception:
                 pass
     elif "NO_NUMBERS" in res:
+        mark_oos(scode, cid, 3600)
         await update_balance(uid, price)
         await bot.answer_callback_query(call.id, "❌ Hazırda bu ölkə üçün aktiv nömrə yoxdur. Balansınızdan pul çıxılmadı, bir az sonra yenidən yoxlayın.", show_alert=True)
     else:
@@ -3291,7 +3305,7 @@ async def stock_watcher_loop():
             for scode, cid in pairs:
                 prices_data = await get_service_prices(scode)
                 try:
-                    count = int(prices_data[cid][scode]["count"])
+                    count = 0 if is_oos(scode, cid) else int(prices_data[cid][scode]["count"])
                     if count > 0:
                         async with aiosqlite.connect(DB_PATH) as db:
                             async with db.execute("SELECT user_id FROM stock_alerts WHERE service = ? AND country_id = ?", (scode, cid)) as cur:
