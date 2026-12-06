@@ -1626,22 +1626,26 @@ def main_reply_menu(user_id: int, lang: str = "az"):
         kb.add(KeyboardButton(t["menu_admin"]))
     return kb
 
-def admin_menu():
-    kb = InlineKeyboardMarkup()
-    kb.row(InlineKeyboardButton("📊 Statistika & API", callback_data="adm_stats"))
-    kb.row(
-        InlineKeyboardButton("🔍 Axtar (ID / @user)", callback_data="adm_search"),
-        InlineKeyboardButton("👥 İstifadəçilər", callback_data="adm_users_all_0")
-    )
-    kb.row(
-        InlineKeyboardButton("⏳ Gözləyən Ödənişlər", callback_data="adm_pending_0"),
-        InlineKeyboardButton("🎁 Promokodlar", callback_data="adm_promos")
-    )
-    kb.row(
-        InlineKeyboardButton("⚙️ Tənzimləmələr", callback_data="adm_settings"),
-        InlineKeyboardButton("📣 Kütləvi Mesaj", callback_data="adm_broadcast")
-    )
-    kb.row(InlineKeyboardButton("📈 Stok Artımını İndi Yoxla", callback_data="adm_check_stock"))
+ADMIN_BTNS = {
+    "stats": "📊 Statistika & API",
+    "search": "🔍 Axtar (ID / @user)",
+    "users": "👥 İstifadəçilər",
+    "pending": "⏳ Gözləyən Ödənişlər",
+    "promos": "🎁 Promokodlar",
+    "settings": "⚙️ Tənzimləmələr",
+    "broadcast": "📣 Kütləvi Mesaj",
+    "stock": "📈 Stok Artımını İndi Yoxla",
+    "back": "🔙 Əsas Menyu",
+}
+
+def admin_reply_menu():
+    kb = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    kb.add(KeyboardButton(ADMIN_BTNS["stats"]))
+    kb.add(KeyboardButton(ADMIN_BTNS["search"]), KeyboardButton(ADMIN_BTNS["users"]))
+    kb.add(KeyboardButton(ADMIN_BTNS["pending"]), KeyboardButton(ADMIN_BTNS["promos"]))
+    kb.add(KeyboardButton(ADMIN_BTNS["settings"]), KeyboardButton(ADMIN_BTNS["broadcast"]))
+    kb.add(KeyboardButton(ADMIN_BTNS["stock"]))
+    kb.add(KeyboardButton(ADMIN_BTNS["back"]))
     return kb
 
 def admin_back_kb(cb: str = "adm_home"):
@@ -1723,7 +1727,7 @@ async def cmd_admin(message):
     if message.from_user.id not in ADMIN_IDS:
         return
     user_states.pop(message.from_user.id, None)
-    await bot.send_message(message.chat.id, "⚙️ <b>Admin Panel</b>", parse_mode="HTML", reply_markup=admin_menu())
+    await bot.send_message(message.chat.id, "⚙️ <b>Admin Panel</b> aktivdir. Aşağıdakı menyudan seçin:", parse_mode="HTML", reply_markup=admin_reply_menu())
 
 # ================= NÖMRƏ ALMA & STOK BİLDİRİŞİ =================
 @bot.callback_query_handler(func=lambda call: call.data == "buy_menu")
@@ -2115,19 +2119,7 @@ async def render_promos_view():
     kb.row(InlineKeyboardButton("🔙 Geri", callback_data="adm_home"))
     return txt, kb
 
-@bot.callback_query_handler(func=lambda call: call.data == "adm_home")
-async def cb_adm_home(call):
-    if call.from_user.id not in ADMIN_IDS:
-        return
-    user_states.pop(call.from_user.id, None)
-    await bot.answer_callback_query(call.id)
-    await safe_edit("⚙️ <b>Admin Panel</b>", call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=admin_menu())
-
-@bot.callback_query_handler(func=lambda call: call.data == "adm_stats")
-async def cb_adm_stats(call):
-    if call.from_user.id not in ADMIN_IDS:
-        return
-    await bot.answer_callback_query(call.id, "⏳")
+async def build_stats_view():
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT COUNT(*), COALESCE(SUM(price), 0), COALESCE(SUM(cost), 0) FROM orders WHERE status = 'DONE'") as cur:
             done_count, total_rev, total_cost = await cur.fetchone()
@@ -2164,15 +2156,10 @@ async def cb_adm_stats(call):
         f"🐻 Grizzly: <b>{g_bal}</b> | 📈 Peakerr: <b>{p_bal}</b>"
     )
     kb = InlineKeyboardMarkup()
-    kb.row(InlineKeyboardButton("🔄 Yenilə", callback_data="adm_stats"), InlineKeyboardButton("🔙 Geri", callback_data="adm_home"))
-    await safe_edit(text, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=kb)
+    kb.row(InlineKeyboardButton("🔄 Yenilə", callback_data="adm_stats"), InlineKeyboardButton("✖️ Bağla", callback_data="adm_home"))
+    return text, kb
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith("adm_users_"))
-async def cb_adm_users(call):
-    if call.from_user.id not in ADMIN_IDS:
-        return
-    _, _, flt, page_str = call.data.split("_")
-    page = int(page_str)
+async def build_users_view(flt: str = "all", page: int = 0):
     per_page = 15
     offset = page * per_page
 
@@ -2224,7 +2211,34 @@ async def cb_adm_users(call):
         nav.append(InlineKeyboardButton("➡️", callback_data=f"adm_users_{flt}_{page + 1}"))
     if nav:
         kb.row(*nav)
-    kb.row(InlineKeyboardButton("🔙 Geri", callback_data="adm_home"))
+    kb.row(InlineKeyboardButton("✖️ Bağla", callback_data="adm_home"))
+    return text, kb
+
+@bot.callback_query_handler(func=lambda call: call.data == "adm_home")
+async def cb_adm_home(call):
+    if call.from_user.id not in ADMIN_IDS:
+        return
+    user_states.pop(call.from_user.id, None)
+    await bot.answer_callback_query(call.id)
+    try:
+        await bot.delete_message(call.message.chat.id, call.message.message_id)
+    except Exception:
+        await safe_edit("⚙️ Aşağıdakı Admin menyusundan seçim edin.", call.message.chat.id, call.message.message_id)
+
+@bot.callback_query_handler(func=lambda call: call.data == "adm_stats")
+async def cb_adm_stats(call):
+    if call.from_user.id not in ADMIN_IDS:
+        return
+    await bot.answer_callback_query(call.id, "⏳")
+    text, kb = await build_stats_view()
+    await safe_edit(text, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("adm_users_"))
+async def cb_adm_users(call):
+    if call.from_user.id not in ADMIN_IDS:
+        return
+    _, _, flt, page_str = call.data.split("_")
+    text, kb = await build_users_view(flt, int(page_str))
     await bot.answer_callback_query(call.id)
     await safe_edit(text, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=kb)
 
@@ -2679,7 +2693,54 @@ async def handle_messages(message):
             return
         elif txt == t["menu_admin"] and uid in ADMIN_IDS:
             user_states.pop(uid, None)
-            await bot.send_message(message.chat.id, "⚙️ <b>Admin Panel</b>", parse_mode="HTML", reply_markup=admin_menu())
+            await bot.send_message(message.chat.id, "⚙️ <b>Admin Panel</b> aktivdir. Aşağıdakı menyudan seçin:", parse_mode="HTML", reply_markup=admin_reply_menu())
+            return
+        elif uid in ADMIN_IDS and txt == ADMIN_BTNS["back"]:
+            user_states.pop(uid, None)
+            await bot.send_message(message.chat.id, "🏠 <b>Əsas Menyu</b>", parse_mode="HTML", reply_markup=main_reply_menu(uid, u["lang"]))
+            return
+        elif uid in ADMIN_IDS and txt == ADMIN_BTNS["stats"]:
+            user_states.pop(uid, None)
+            wmsg = await bot.send_message(message.chat.id, "⏳ Statistika hesablanır...")
+            stxt, skb = await build_stats_view()
+            await safe_edit(stxt, message.chat.id, wmsg.message_id, parse_mode="HTML", reply_markup=skb)
+            return
+        elif uid in ADMIN_IDS and txt == ADMIN_BTNS["search"]:
+            user_states[uid] = {"step": "adm_search"}
+            await bot.send_message(message.chat.id, "🔍 Axtarmaq istədiyiniz <code>USER_ID</code> və ya <code>@username</code> yazın:", parse_mode="HTML", reply_markup=admin_back_kb("adm_home"))
+            return
+        elif uid in ADMIN_IDS and txt == ADMIN_BTNS["users"]:
+            user_states.pop(uid, None)
+            utxt, ukb = await build_users_view("all", 0)
+            await bot.send_message(message.chat.id, utxt, parse_mode="HTML", reply_markup=ukb)
+            return
+        elif uid in ADMIN_IDS and txt == ADMIN_BTNS["pending"]:
+            user_states.pop(uid, None)
+            ptxt, pkb = await render_pending_view(0)
+            await bot.send_message(message.chat.id, ptxt, parse_mode="HTML", reply_markup=pkb)
+            return
+        elif uid in ADMIN_IDS and txt == ADMIN_BTNS["promos"]:
+            user_states.pop(uid, None)
+            prtxt, prkb = await render_promos_view()
+            await bot.send_message(message.chat.id, prtxt, parse_mode="HTML", reply_markup=prkb)
+            return
+        elif uid in ADMIN_IDS and txt == ADMIN_BTNS["settings"]:
+            user_states.pop(uid, None)
+            settxt, setkb = await build_settings_view()
+            await bot.send_message(message.chat.id, settxt, parse_mode="HTML", reply_markup=setkb)
+            return
+        elif uid in ADMIN_IDS and txt == ADMIN_BTNS["broadcast"]:
+            user_states[uid] = {"step": "adm_broadcast"}
+            await bot.send_message(message.chat.id, "📣 Bütün istifadəçilərə göndəriləcək mesajı yazın:", parse_mode="HTML", reply_markup=admin_back_kb("adm_home"))
+            return
+        elif uid in ADMIN_IDS and txt == ADMIN_BTNS["stock"]:
+            user_states.pop(uid, None)
+            wmsg = await bot.send_message(message.chat.id, "⏳ Stoklar yoxlanılır...")
+            alerts_sent = await run_stock_growth_check(manual_uid=uid)
+            if alerts_sent == 0:
+                await safe_edit(f"ℹ️ Son yoxlamadan bəri <b>{STOCK_ALERT_MIN}+</b> ədəd artan stok tapılmadı.", message.chat.id, wmsg.message_id, parse_mode="HTML")
+            else:
+                await safe_edit(f"✅ <b>{alerts_sent}</b> stok artımı aşkarlandı və göndərildi!", message.chat.id, wmsg.message_id, parse_mode="HTML")
             return
 
     state = user_states.get(uid)
