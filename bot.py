@@ -1836,8 +1836,28 @@ async def cb_confirm_country(call):
     except Exception:
         kb = InlineKeyboardMarkup()
         kb.row(InlineKeyboardButton(t["notify_stock"], callback_data=f"notify_{scode}_{cid}"))
+        alts = []
+        if isinstance(prices_data, dict):
+            for alt_name, alt_cid in COUNTRIES.items():
+                if alt_cid == cid or is_oos(scode, alt_cid):
+                    continue
+                try:
+                    alt_info = prices_data[alt_cid][scode]
+                    alt_cnt = int(alt_info.get("count", 0))
+                    alt_cost = float(alt_info.get("cost", 0))
+                    if alt_cnt > 0 and alt_cost > 0:
+                        alt_sell = round((alt_cost * USD_TO_AZN) * MARGIN, 2)
+                        alts.append((alt_sell, alt_cid, alt_name, alt_cnt))
+                except Exception:
+                    continue
+        alts.sort(key=lambda x: x[0])
+        for alt_sell, alt_cid, alt_name, alt_cnt in alts[:3]:
+            kb.row(InlineKeyboardButton(f"{alt_name} — {alt_sell} AZN ({alt_cnt})", callback_data=f"country_{scode}_{alt_cid}"))
         kb.row(InlineKeyboardButton("🔙", callback_data=f"srv_{scode}"))
-        await safe_edit(t["no_stock"], call.message.chat.id, call.message.message_id, reply_markup=kb)
+        msg = t["no_stock"]
+        if alts:
+            msg += "\n\n💡 <b>Hazırda aktiv ən ucuz ölkələr:</b>"
+        await safe_edit(msg, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=kb)
         return
 
     sname = next((k for k, v in SERVICES.items() if v == scode), scode)
