@@ -1280,7 +1280,7 @@ async def give_ref_deposit_bonus(user_id: int, deposit_amount: float):
 # ================= CRYPTOBOT & TELEGRAM STARS =================
 receipt_cooldown = {}
 
-async def cryptobot_create_invoice(amount_azn: float):
+async def cryptobot_create_invoice(amount_azn: float, uid: int = 0):
     amount_usd = round(amount_azn / USD_TO_AZN, 2)
     if amount_usd < 0.1:
         amount_usd = 0.1
@@ -1290,7 +1290,8 @@ async def cryptobot_create_invoice(amount_azn: float):
         "fiat": "USD",
         "amount": str(amount_usd),
         "accepted_assets": "USDT,TON,BTC,ETH",
-        "description": f"ZEON Bot Balans ({amount_azn} AZN)"
+        "description": f"ZEON Bot Balans ({amount_azn} AZN)",
+        "payload": f"crypto_{uid}_{amount_azn}"
     }
     timeout = aiohttp.ClientTimeout(total=15)
     try:
@@ -1357,7 +1358,7 @@ async def cb_pay_crypto_create(call):
         return
     amt = float(call.data.split("_")[1])
     await bot.answer_callback_query(call.id, "⏳ Faktura yaradılır...")
-    inv = await cryptobot_create_invoice(amt)
+    inv = await cryptobot_create_invoice(amt, call.from_user.id)
     if not inv:
         await bot.send_message(call.message.chat.id, "❌ CryptoBot ilə əlaqə xətası. Bir az sonra yoxlayın.")
         return
@@ -3183,6 +3184,75 @@ async def handle_messages(message):
             await bot.send_message(uid, f"✅ Göndərildi: {sent} | Bloklayan (passiv): {blocked}", reply_markup=admin_back_kb("adm_home"))
 
 # ================= STOK BİLDİRİŞİ ARXA PLAN TASKI =================
+_SEEN_CRYPTO_INVOICES = set()
+
+async def crypto_watcher_loop():
+    while True:
+        await asyncio.sleep(15)
+        if not CRYPTO_PAY_TOKEN:
+            continue
+        headers = {"Crypto-Pay-API-Token": CRYPTO_PAY_TOKEN}
+        timeout = aiohttp.ClientTimeout(total=15)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get("https://pay.crypt.bot/api/getInvoices?status=paid&count=50") as r:
+                    data = await r.json()
+            if not data.get("ok"):
+                continue
+            items = data.get("result", {}).get("items", [])
+            for inv in items:
+                inv_id = inv.get("invoice_id")
+                if not inv_id or inv_id in _SEEN_CRYPTO_INVOICES:
+                    continue
+                pl = inv.get("payload") or ""
+                if not pl.startswith("crypto_"):
+                    _SEEN_CRYPTO_INVOICES.add(inv_id)
+                    continue
+                parts = pl.split("_")
+                if len(parts) != 3:
+                    _SEEN_CRYPTO_INVOICES.add(inv_id)
+                    continue
+                uid = int(parts[1])
+                amt = float(parts[2])
+                if uid <= 0 or amt <= 0:
+                    _SEEN_CRYPTO_INVOICES.add(inv_id)
+                    continue
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                credited = False
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.execute("BEGIN")
+                    try:
+                        cur = await db.execute(
+                            "INSERT OR IGNORE INTO paid_invoices (invoice_id, user_id, amount, method, created_at) VALUES (?, ?, ?, 'cryptobot', ?)",
+                            (f"crypto_{inv_id}", uid, amt, now_str)
+                        )
+                        if cur.rowcount > 0:
+                            await db.execute(
+                                "UPDATE users SET balance = ROUND((balance + ?)::numeric, 2)::double precision WHERE user_id = ?",
+                                (amt, uid)
+                            )
+                            await db.commit()
+                            credited = True
+                        else:
+                            await db.rollback()
+                    except Exception:
+                        await db.rollback()
+                        raise
+                _SEEN_CRYPTO_INVOICES.add(inv_id)
+                if credited:
+                    if "give_ref_deposit_bonus" in globals():
+                        await give_ref_deposit_bonus(uid, amt)
+                    try:
+                        await bot.send_message(
+                            uid,
+                            f"✅ <b>CryptoBot Ödənişi Təsdiqləndi!</b>\n💰 Balansınıza <b>+{amt} AZN</b> əlavə edildi.",
+                            parse_mode="HTML"
+                        )
+                    except Exception:
+                        pass
+        except Exception as e:
+            print("CryptoBot watcher xətası:", e)
+
 async def stock_watcher_loop():
     while True:
         await asyncio.sleep(60)
@@ -3316,6 +3386,7 @@ async def main():
             waiting_rows = await cur.fetchall()
     for w_uid, w_act, w_phone, w_price, w_srv, w_cid in waiting_rows:
         asyncio.create_task(wait_for_sms(w_uid, w_act, w_phone, w_price, w_srv, w_cid))
+    asyncio.create_task(crypto_watcher_loop())
     asyncio.create_task(stock_watcher_loop())
     asyncio.create_task(stock_growth_watcher_loop())
     asyncio.create_task(smm_watcher_loop())
