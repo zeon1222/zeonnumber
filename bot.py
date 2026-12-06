@@ -173,7 +173,15 @@ async def start_health_server():
     await site.start()
 
 import aiohttp
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+try:
+    from zoneinfo import ZoneInfo
+    BAKU_TZ = ZoneInfo("Asia/Baku")
+except Exception:
+    BAKU_TZ = timezone(timedelta(hours=4))
+
+def baku_now():
+    return datetime.now(BAKU_TZ)
 from telebot.async_telebot import AsyncTeleBot
 from telebot.apihelper import ApiTelegramException
 from telebot.types import (
@@ -389,7 +397,7 @@ BOT_USERNAME = ""
 rate_limits = {}
 
 def is_rate_limited(uid: int, key: str, seconds: float = 2.5) -> bool:
-    now = datetime.now().timestamp()
+    now = baku_now().timestamp()
     k = (uid, key)
     if now - rate_limits.get(k, 0) < seconds:
         return True
@@ -566,7 +574,7 @@ async def get_user(user_id: int, username: str = None, ref_id: int = None):
                         ref = ref_id
             join_paid = 0 if ref else 1
             await db.execute(
-                "INSERT INTO users (user_id, username, balance, is_banned, referrer_id, lang, accepted_rules, is_active, ref_join_paid) VALUES (?, ?, 0.0, 0, ?, 'az', 0, 1, ?)",
+                "INSERT OR IGNORE INTO users (user_id, username, balance, is_banned, referrer_id, lang, accepted_rules, is_active, ref_join_paid) VALUES (?, ?, 0.0, 0, ?, 'az', 0, 1, ?)",
                 (user_id, username or "Yoxdur", ref, join_paid)
             )
             await db.commit()
@@ -606,11 +614,11 @@ def mask_phone(phone: str) -> str:
     return phone[:2] + "xxxx"
 
 COUNTRY_SHORT = {
-    "156": "🇦🇿 AZ",
-    "62": "🇹🇷 TR",
-    "0": "🇷🇺 RU",
-    "128": "🇬🇪 GE",
-    "187": "🇺🇸 US"
+    "156": "🇦🇿 AZ", "62": "🇹🇷 TR", "0": "🇷🇺 RU", "128": "🇬🇪 GE",
+    "187": "🇺🇸 US", "1": "🇺🇦 UA", "2": "🇰🇿 KZ", "16": "🇬🇧 UK",
+    "43": "🇩🇪 DE", "78": "🇫🇷 FR", "15": "🇵🇱 PL", "48": "🇳🇱 NL",
+    "6": "🇮🇩 ID", "4": "🇵🇭 PH", "10": "🇻🇳 VN", "73": "🇧🇷 BR",
+    "22": "🇮🇳 IN", "56": "🇪🇸 ES", "86": "🇮🇹 IT", "36": "🇨🇦 CA"
 }
 
 SERVICE_SHORT = {
@@ -802,7 +810,7 @@ async def peakerr_request(params: dict, retries: int = 2):
     return None
 
 async def get_peakerr_services():
-    now = datetime.now().timestamp()
+    now = baku_now().timestamp()
     if smm_cache["data"] and now - smm_cache["time"] < 600:
         return smm_cache["data"]
     res = await peakerr_request({"action": "services"})
@@ -1147,11 +1155,16 @@ async def cb_dl_media(call):
             return
         fmt = "bestaudio/best" if is_audio else "best[ext=mp4]/best"
         proc = await asyncio.create_subprocess_exec(
-            "yt-dlp", "-g", "-f", fmt, "--no-playlist", "--no-warnings", url,
+            "yt-dlp", "-g", "-f", fmt, "--no-playlist", "--no-warnings", "--", url,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise
         direct_url = stdout.decode().strip().splitlines()[0] if stdout else ""
         if direct_url:
             if is_audio:
@@ -1197,7 +1210,7 @@ async def cb_tmail_create(call):
         await update_balance(uid, TEMP_MAIL_PRICE)
         await bot.send_message(call.message.chat.id, "❌ Xidmət müvəqqəti əlçatan deyil. Bir az sonra yoxlayın.")
         return
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
             "INSERT INTO temp_emails (user_id, email, token, created_at) VALUES (?, ?, ?, ?)",
@@ -1337,7 +1350,7 @@ async def cb_pay_card_menu(call):
         await bot.answer_callback_query(call.id)
         return
     uid = call.from_user.id
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = baku_now().strftime("%Y-%m-%d")
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT SUM(amount) FROM payments WHERE user_id = ? AND status IN ('PENDING', 'APPROVED') AND created_at LIKE ?", (uid, f"{today}%")) as cur:
             today_dep = (await cur.fetchone())[0] or 0.0
@@ -1369,6 +1382,9 @@ async def cb_pay_crypto_create(call):
     if not await ensure_access(call.from_user.id, call.message.chat.id):
         await bot.answer_callback_query(call.id)
         return
+    if is_rate_limited(call.from_user.id, "pcrypto", 3.0):
+        await bot.answer_callback_query(call.id, "⏳ Zəhmət olmasa 3 saniyə gözləyin...")
+        return
     amt = float(call.data.split("_")[1])
     await bot.answer_callback_query(call.id, "⏳ Faktura yaradılır...")
     inv = await cryptobot_create_invoice(amt, call.from_user.id)
@@ -1393,9 +1409,11 @@ async def cb_pay_crypto_check(call):
     if is_rate_limited(call.from_user.id, "ccheck", 3.0):
         await bot.answer_callback_query(call.id, "⏳ Zəhmət olmasa 3 saniyə gözləyin...")
         return
-    _, inv_id_str, amt_str = call.data.split("_")
-    inv_id = int(inv_id_str)
-    amt = float(amt_str)
+    parts = call.data.split("_")
+    if len(parts) < 2 or not parts[1].isdigit():
+        await bot.answer_callback_query(call.id, "❌ Yanlış faktura.", show_alert=True)
+        return
+    inv_id = int(parts[1])
     uid = call.from_user.id
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT 1 FROM paid_invoices WHERE invoice_id = ?", (f"crypto_{inv_id}",)) as cur:
@@ -1407,7 +1425,16 @@ async def cb_pay_crypto_check(call):
         await bot.answer_callback_query(call.id, "❌ Yoxlama xətası.", show_alert=True)
         return
     if inv.get("status") == "paid":
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        pl = inv.get("payload") or ""
+        pl_parts = pl.split("_")
+        if len(pl_parts) != 3 or pl_parts[0] != "crypto" or not pl_parts[1].isdigit() or int(pl_parts[1]) != uid:
+            await bot.answer_callback_query(call.id, "❌ Bu faktura sizə aid deyil.", show_alert=True)
+            return
+        amt = float(pl_parts[2])
+        if amt <= 0:
+            await bot.answer_callback_query(call.id, "❌ Yanlış məbləğ.", show_alert=True)
+            return
+        now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
         try:
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute("BEGIN")
@@ -1499,7 +1526,7 @@ async def successful_payment_handler(message):
         uid = int(uid_str)
         amt = float(amt_str)
         charge_id = message.successful_payment.telegram_payment_charge_id
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("BEGIN")
             try:
@@ -1512,8 +1539,14 @@ async def successful_payment_handler(message):
                     return
                 await db.execute("UPDATE users SET balance = ROUND((balance + ?)::numeric, 2)::double precision WHERE user_id = ?", (amt, uid))
                 await db.commit()
-            except Exception:
+            except Exception as e:
                 await db.rollback()
+                logging.exception("Stars DB xətası: %s", e)
+                for adm in ADMIN_IDS:
+                    try:
+                        await bot.send_message(adm, f"⚠️ <b>Stars DB Xətası!</b>\n👤 <code>{uid}</code> | 💵 {amt} AZN\n🆔 <code>{charge_id}</code>", parse_mode="HTML")
+                    except Exception:
+                        pass
                 return
         if "give_ref_deposit_bonus" in globals():
             await give_ref_deposit_bonus(uid, amt)
@@ -1522,7 +1555,7 @@ async def successful_payment_handler(message):
 
 # ================= GÜNDƏLİK QAZANC HESABATI =================
 async def build_daily_report_text():
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = baku_now().strftime("%Y-%m-%d")
     orders_cnt = 0
     orders_sum = 0.0
     dep_cnt = 0
@@ -1570,7 +1603,7 @@ async def daily_report_loop():
     last_sent_date = None
     while True:
         try:
-            now = datetime.now()
+            now = baku_now()
             today_str = now.strftime("%Y-%m-%d")
             if now.hour == 23 and now.minute == 55 and last_sent_date != today_str:
                 last_sent_date = today_str
@@ -1859,9 +1892,35 @@ async def _cb_buy_number_impl(call):
         await bot.answer_callback_query(call.id, f"⚠️ Maksimum {MAX_ACTIVE_ORDERS} aktiv sifariş!", show_alert=True)
         return
 
-    _, scode, cid, price_str, cost_str = call.data.split("_")
-    price = float(price_str)
-    cost_azn = float(cost_str)
+    parts = call.data.split("_")
+    if len(parts) < 4:
+        await bot.answer_callback_query(call.id, "❌ Yanlış sorğu.", show_alert=True)
+        return
+    scode, cid = parts[1], parts[2]
+    try:
+        expected_price = float(parts[3])
+    except ValueError:
+        await bot.answer_callback_query(call.id, "❌ Yanlış qiymət.", show_alert=True)
+        return
+
+    prices_data = await get_service_prices(scode)
+    try:
+        info = prices_data[cid][scode]
+        raw_cost = float(info["cost"])
+        count = 0 if is_oos(scode, cid) else int(info["count"])
+        if count == 0 or raw_cost <= 0:
+            raise ValueError("No stock")
+        cost_azn = round(raw_cost * USD_TO_AZN, 2)
+        price = round((raw_cost * USD_TO_AZN) * MARGIN, 2)
+        if price <= 0:
+            raise ValueError("Invalid price")
+    except Exception:
+        await bot.answer_callback_query(call.id, "❌ Hazırda bu ölkə üçün aktiv nömrə yoxdur.", show_alert=True)
+        return
+
+    if abs(price - expected_price) > 0.01:
+        await bot.answer_callback_query(call.id, f"⚠️ Qiymət yenilənib ({price} AZN). Zəhmət olmasa ölkəni yenidən seçin.", show_alert=True)
+        return
 
     if u["balance"] < price:
         await bot.answer_callback_query(call.id, "❌ Balans kifayət deyil!", show_alert=True)
@@ -1883,7 +1942,7 @@ async def _cb_buy_number_impl(call):
             await asyncio.sleep(0.5)
     if res.startswith("ACCESS_NUMBER"):
         _, act_id, phone = res.split(":", 2)
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute(
                 "INSERT INTO orders (activation_id, user_id, service, phone, price, cost, status, created_at, country_id) VALUES (?, ?, ?, ?, ?, ?, 'WAITING', ?, ?)",
@@ -1939,7 +1998,7 @@ async def wait_for_sms(uid: int, act_id: str, phone: str, price: float, scode: s
         if res.startswith("STATUS_OK"):
             code = res.split(":", 1)[1]
             async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute("UPDATE orders SET status = 'DONE', got_code = 1 WHERE activation_id = ?", (act_id,))
+                await db.execute("UPDATE orders SET status = 'DONE', got_code = 1 WHERE activation_id = ? AND status = 'WAITING'", (act_id,))
                 await db.commit()
             kb = InlineKeyboardMarkup()
             kb.row(InlineKeyboardButton("🔄 Yeni kod istə", callback_data=f"newcode_{act_id}"))
@@ -1955,28 +2014,34 @@ async def wait_for_sms(uid: int, act_id: str, phone: str, price: float, scode: s
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT status, COALESCE(got_code, 0) FROM orders WHERE activation_id = ?", (act_id,)) as cur:
             row = await cur.fetchone()
-        if row and row[0] == "WAITING":
-            if row[1] == 1:
-                await db.execute("UPDATE orders SET status = 'DONE' WHERE activation_id = ? AND status = 'WAITING'", (act_id,))
-                await db.commit()
-                try:
-                    await bot.send_message(uid, f"⌛ Yeni kod üçün vaxt bitdi: <code>+{phone}</code> tamamlandı.", parse_mode="HTML")
-                except Exception:
-                    pass
-                return
-            await grizzly_request({"action": "setStatus", "id": act_id, "status": "8"})
-            cur = await db.execute("UPDATE orders SET status = 'CANCELLED' WHERE activation_id = ? AND status = 'WAITING' AND COALESCE(got_code, 0) = 0", (act_id,))
-            if cur.rowcount == 0:
-                return
+        if row and row[0] == "WAITING" and row[1] == 1:
+            await db.execute("UPDATE orders SET status = 'DONE' WHERE activation_id = ? AND status = 'WAITING'", (act_id,))
             await db.commit()
-            await update_balance(uid, price)
+    if row and row[0] == "WAITING":
+        if row[1] == 1:
             try:
-                await bot.send_message(uid, f"⌛ Vaxt bitdi: <code>+{phone}</code> ləğv edildi, {price} AZN qaytarıldı.", parse_mode="HTML")
+                await bot.send_message(uid, f"⌛ Yeni kod üçün vaxt bitdi: <code>+{phone}</code> tamamlandı.", parse_mode="HTML")
             except Exception:
                 pass
+            return
+        await grizzly_request({"action": "setStatus", "id": act_id, "status": "8"})
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("UPDATE orders SET status = 'CANCELLED' WHERE activation_id = ? AND status = 'WAITING' AND COALESCE(got_code, 0) = 0", (act_id,))
+            rc = cur.rowcount
+            await db.commit()
+        if rc == 0:
+            return
+        await update_balance(uid, price)
+        try:
+            await bot.send_message(uid, f"⌛ Vaxt bitdi: <code>+{phone}</code> ləğv edildi, {price} AZN qaytarıldı.", parse_mode="HTML")
+        except Exception:
+            pass
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("newcode_"))
 async def cb_new_code(call):
+    if is_rate_limited(call.from_user.id, f"newcode_{call.data}", 5.0):
+        await bot.answer_callback_query(call.id, "⏳ Zəhmət olmasa 5 saniyə gözləyin...")
+        return
     if not await ensure_access(call.from_user.id, call.message.chat.id):
         await bot.answer_callback_query(call.id)
         return
@@ -2018,14 +2083,13 @@ async def cb_cancel(call):
     if "EARLY_CANCEL_DENIED" in res:
         await bot.answer_callback_query(call.id, "⏳ API hələ ləğvə icazə vermir (bəzi ölkələrdə 2–5 dəq gözləmə tələb olunur). Bir az sonra yenidən yoxlayın.", show_alert=True)
         return
-    if "BAD_STATUS" in res or "ERROR" in res:
+    if "ACCESS_CANCEL" not in res:
         st_res = await grizzly_request({"action": "getStatus", "id": act_id})
         if st_res.startswith("STATUS_OK"):
             await bot.answer_callback_query(call.id, "📩 Artıq SMS kod gəlib, ləğv etmək mümkün deyil!", show_alert=True)
             return
-        if "ERROR" in res:
-            await bot.answer_callback_query(call.id, "⚠️ API cavab vermədi, bir neçə saniyə sonra yenidən yoxlayın.", show_alert=True)
-            return
+        await bot.answer_callback_query(call.id, "⚠️ API ləğvi təsdiqləmədi, bir neçə saniyə sonra yenidən yoxlayın.", show_alert=True)
+        return
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("UPDATE orders SET status = 'CANCELLED' WHERE activation_id = ? AND status = 'WAITING'", (act_id,))
         if cur.rowcount == 0:
@@ -2077,14 +2141,13 @@ async def cb_swap(call):
         if "EARLY_CANCEL_DENIED" in res:
             await bot.answer_callback_query(call.id, "⏳ API hələ dəyişməyə icazə vermir (bəzi ölkələrdə 2–5 dəq gözləmə tələb olunur). Bir az sonra yenidən yoxlayın.", show_alert=True)
             return
-        if "BAD_STATUS" in res or "ERROR" in res:
+        if "ACCESS_CANCEL" not in res:
             st_res = await grizzly_request({"action": "getStatus", "id": act_id})
             if st_res.startswith("STATUS_OK"):
                 await bot.answer_callback_query(call.id, "📩 Artıq SMS kod gəlib, dəyişmək mümkün deyil!", show_alert=True)
                 return
-            if "ERROR" in res:
-                await bot.answer_callback_query(call.id, "⚠️ API cavab vermədi, bir neçə saniyə sonra yenidən yoxlayın.", show_alert=True)
-                return
+            await bot.answer_callback_query(call.id, "⚠️ API ləğvi təsdiqləmədi, bir neçə saniyə sonra yenidən yoxlayın.", show_alert=True)
+            return
 
         async with aiosqlite.connect(DB_PATH) as db:
             cur = await db.execute(
@@ -2118,7 +2181,7 @@ async def cb_swap(call):
         _LAST_SWAP_AT[uid] = asyncio.get_running_loop().time()
         if new_res.startswith("ACCESS_NUMBER"):
             _, new_act_id, new_phone = new_res.split(":", 2)
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute(
                     "INSERT INTO orders (activation_id, user_id, service, phone, price, cost, status, created_at, country_id) VALUES (?, ?, ?, ?, ?, ?, 'WAITING', ?, ?)",
@@ -2140,6 +2203,8 @@ async def cb_swap(call):
         else:
             await update_balance(uid, price)
             await bot.answer_callback_query(call.id)
+            if "NO_NUMBERS" in new_res:
+                mark_oos(scode, cid, 3600)
             if "NO_BALANCE" in new_res:
                 for adm in ADMIN_IDS:
                     try:
@@ -2259,7 +2324,7 @@ async def render_pending_view(page: int = 0):
     return txt, kb
 
 async def render_promos_view():
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT code, amount, uses_left, expires_at FROM promocodes WHERE uses_left > 0 ORDER BY expires_at ASC") as cur:
             rows = await cur.fetchall()
@@ -2998,10 +3063,10 @@ async def handle_messages(message):
             "service": state["sid"],
             "link": state["link"],
             "quantity": qty
-        })
+        }, retries=0)
         if isinstance(res, dict) and "order" in res:
             oid = int(res["order"])
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute(
                     "INSERT INTO smm_orders (order_id, user_id, service_id, service_name, link, quantity, price, cost, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?)",
@@ -3031,7 +3096,7 @@ async def handle_messages(message):
     if step == "waiting_promo" and message.content_type == "text":
         user_states.pop(uid, None)
         pcode = message.text.strip().upper()
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("BEGIN")
             try:
@@ -3077,7 +3142,7 @@ async def handle_messages(message):
     elif step == "waiting_amount" and message.content_type == "text":
         try:
             amount = round(float(message.text.replace(",", ".")), 2)
-            today = datetime.now().strftime("%Y-%m-%d")
+            today = baku_now().strftime("%Y-%m-%d")
             async with aiosqlite.connect(DB_PATH) as db:
                 async with db.execute("SELECT SUM(amount) FROM payments WHERE user_id = ? AND status IN ('PENDING', 'APPROVED') AND created_at LIKE ?", (uid, f"{today}%")) as cur:
                     today_dep = (await cur.fetchone())[0] or 0.0
@@ -3093,7 +3158,7 @@ async def handle_messages(message):
     elif step == "waiting_proof":
         amount = state["amount"]
         user_states.pop(uid, None)
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
         async with aiosqlite.connect(DB_PATH) as db:
             cur = await db.execute("INSERT INTO payments (user_id, amount, status, created_at) VALUES (?, ?, 'PENDING', ?)", (uid, amount, now_str))
             pay_id = cur.lastrowid
@@ -3184,7 +3249,7 @@ async def handle_messages(message):
                 pamt_f, puses_i, pdays_i = float(pamt), int(puses), int(pdays)
                 if not math.isfinite(pamt_f) or pamt_f <= 0 or puses_i <= 0 or pdays_i <= 0:
                     raise ValueError("Invalid")
-                exp = datetime.fromtimestamp(datetime.now().timestamp() + pdays_i * 86400).strftime("%Y-%m-%d %H:%M:%S")
+                exp = (baku_now() + timedelta(days=pdays_i)).strftime("%Y-%m-%d %H:%M:%S")
                 async with aiosqlite.connect(DB_PATH) as db:
                     await db.execute("INSERT OR REPLACE INTO promocodes (code, amount, uses_left, expires_at) VALUES (?, ?, ?, ?)", (pcode.upper(), round(pamt_f, 2), puses_i, exp))
                     await db.commit()
@@ -3259,7 +3324,7 @@ async def crypto_watcher_loop():
                 if uid <= 0 or amt <= 0:
                     _SEEN_CRYPTO_INVOICES.add(inv_id)
                     continue
-                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
                 credited = False
                 async with aiosqlite.connect(DB_PATH) as db:
                     await db.execute("BEGIN")
@@ -3347,7 +3412,7 @@ async def run_stock_growth_check(manual_uid: int = None) -> int:
         for cname, cid in COUNTRIES.items():
             try:
                 info = prices_data[cid][scode]
-                cnt = int(info["count"])
+                cnt = 0 if is_oos(scode, cid) else int(info["count"])
                 raw_cost = float(info["cost"])
             except Exception:
                 continue
@@ -3368,7 +3433,7 @@ async def run_stock_growth_check(manual_uid: int = None) -> int:
     increases.sort(key=lambda x: x[0], reverse=True)
     targets = [manual_uid] if manual_uid else ADMIN_IDS
     sent_count = 0
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
 
     for diff, sname, cname, old_cnt, new_cnt, sell_price in increases[:5]:
         post_text = (
