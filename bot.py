@@ -2859,7 +2859,15 @@ async def handle_messages(message):
         else:
             await update_balance(uid, total_price)
             err = res.get("error", "Naməlum xəta") if isinstance(res, dict) else "API xətası"
-            await bot.send_message(message.chat.id, f"❌ Xəta: {err}")
+            if "fund" in str(err).lower() or "balance" in str(err).lower():
+                await bot.send_message(message.chat.id, "⚠️ Texniki problem baş verdi. Adminə məlumat verildi, balansınız geri qaytarıldı.")
+                for adm in ADMIN_IDS:
+                    try:
+                        await bot.send_message(adm, f"🚨 <b>Peakerr hesabında balans bitib!</b>\n👤 İstifadəçi: <code>{uid}</code> | Cəhd: {total_price} AZN", parse_mode="HTML")
+                    except Exception:
+                        pass
+            else:
+                await bot.send_message(message.chat.id, f"❌ Xəta: {err}")
         return
 
     if step == "waiting_promo" and message.content_type == "text":
