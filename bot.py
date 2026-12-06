@@ -1859,7 +1859,10 @@ async def cb_buy_number(call):
             await db.commit()
 
         kb = InlineKeyboardMarkup()
-        kb.row(InlineKeyboardButton("❌ Ləğv et", callback_data=f"cancel_{act_id}"))
+        kb.row(
+            InlineKeyboardButton("🔄 Nömrəni Dəyiş", callback_data=f"swap_{act_id}"),
+            InlineKeyboardButton("❌ Ləğv et", callback_data=f"cancel_{act_id}")
+        )
         await bot.answer_callback_query(call.id)
         await safe_edit(
             f"✅ Nömrə alındı!\n\n📞 <code>+{phone}</code>\n⏳ SMS kod gözlənilir (15 dəq)...",
@@ -1994,6 +1997,118 @@ async def cb_cancel(call):
         await db.commit()
     await update_balance(uid, price)
     await safe_edit(f"❌ Ləğv edildi. {price} AZN qaytarıldı.", call.message.chat.id, call.message.message_id)
+
+_ACTIVE_SWAP_USERS = set()
+_LAST_SWAP_AT = {}
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("swap_"))
+async def cb_swap(call):
+    act_id = call.data.split("_")[1]
+    uid = call.from_user.id
+    now_ts = asyncio.get_running_loop().time()
+
+    if uid in _ACTIVE_SWAP_USERS:
+        await bot.answer_callback_query(call.id, "⏳ Gözləyin, nömrə dəyişdirilir...", show_alert=True)
+        return
+
+    last_ts = _LAST_SWAP_AT.get(uid, 0.0)
+    if now_ts - last_ts < 5.0:
+        wait_sec = max(1, int(5.0 - (now_ts - last_ts) + 0.99))
+        await bot.answer_callback_query(call.id, f"⏳ Zəhmət olmasa {wait_sec} saniyə gözləyin...", show_alert=True)
+        return
+
+    _ACTIVE_SWAP_USERS.add(uid)
+    _LAST_SWAP_AT[uid] = now_ts
+    try:
+        if not await ensure_access(uid, call.message.chat.id):
+            return
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                "SELECT user_id, price, cost, status, service, country_id, COALESCE(got_code, 0) FROM orders WHERE activation_id = ?",
+                (act_id,)
+            ) as cur:
+                row = await cur.fetchone()
+            if not row or row[0] != uid or row[3] != "WAITING":
+                await bot.answer_callback_query(call.id, "❌ Aktiv deyil.", show_alert=True)
+                return
+        _, price, cost_azn, _, scode, cid, got_code = row
+        if got_code == 1:
+            await bot.answer_callback_query(call.id, "📩 Artıq SMS kod gəlib, dəyişmək mümkün deyil!", show_alert=True)
+            return
+
+        res = await grizzly_request({"action": "setStatus", "id": act_id, "status": "8"})
+        if "EARLY_CANCEL_DENIED" in res:
+            await bot.answer_callback_query(call.id, "⏳ Nömrə yeni alınıb. 2 dəqiqə sonra dəyişə bilərsiniz.", show_alert=True)
+            return
+        if "BAD_STATUS" in res or "ERROR" in res:
+            st_res = await grizzly_request({"action": "getStatus", "id": act_id})
+            if st_res.startswith("STATUS_OK"):
+                await bot.answer_callback_query(call.id, "📩 Artıq SMS kod gəlib, dəyişmək mümkün deyil!", show_alert=True)
+                return
+            if "ERROR" in res:
+                await bot.answer_callback_query(call.id, "⚠️ API cavab vermədi, bir neçə saniyə sonra yenidən yoxlayın.", show_alert=True)
+                return
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                "UPDATE orders SET status = 'CANCELLED' WHERE activation_id = ? AND status = 'WAITING' AND COALESCE(got_code, 0) = 0",
+                (act_id,)
+            )
+            if cur.rowcount == 0:
+                await bot.answer_callback_query(call.id, "❌ Artıq ləğv edilib və ya tamamlanıb.", show_alert=True)
+                return
+            await db.commit()
+
+        await update_balance(uid, price)
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                "UPDATE users SET balance = ROUND((balance - ?)::numeric, 2)::double precision WHERE user_id = ? AND balance >= ?",
+                (price, uid, price)
+            )
+            if cur.rowcount == 0:
+                await bot.answer_callback_query(call.id, f"✅ Köhnə nömrə ləğv edildi ({price} AZN qaytarıldı), balans kifayət etmədi.", show_alert=True)
+                return
+            await db.commit()
+
+        new_res = await grizzly_request({"action": "getNumber", "service": scode, "country": cid}, retries=0)
+        _LAST_SWAP_AT[uid] = asyncio.get_running_loop().time()
+        if new_res.startswith("ACCESS_NUMBER"):
+            _, new_act_id, new_phone = new_res.split(":", 2)
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute(
+                    "INSERT INTO orders (activation_id, user_id, service, phone, price, cost, status, created_at, country_id) VALUES (?, ?, ?, ?, ?, ?, 'WAITING', ?, ?)",
+                    (new_act_id, uid, scode, new_phone, price, cost_azn, now_str, cid)
+                )
+                await db.commit()
+
+            kb = InlineKeyboardMarkup()
+            kb.row(
+                InlineKeyboardButton("🔄 Nömrəni Dəyiş", callback_data=f"swap_{new_act_id}"),
+                InlineKeyboardButton("❌ Ləğv et", callback_data=f"cancel_{new_act_id}")
+            )
+            await bot.answer_callback_query(call.id, "🔄 Yeni nömrə verildi!")
+            await safe_edit(
+                f"🔄 Nömrə dəyişdirildi!\n\n📞 <code>+{new_phone}</code>\n⏳ SMS kod gözlənilir (15 dəq)...",
+                call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=kb
+            )
+            asyncio.create_task(wait_for_sms(uid, new_act_id, new_phone, price, scode, cid))
+        else:
+            await update_balance(uid, price)
+            await bot.answer_callback_query(call.id)
+            if "NO_BALANCE" in new_res:
+                for adm in ADMIN_IDS:
+                    try:
+                        await bot.send_message(adm, "🚨 Grizzly hesabında balans bitib!")
+                    except Exception:
+                        pass
+            await safe_edit(
+                f"❌ Köhnə nömrə ləğv edildi və {price} AZN balansınıza qaytarıldı.\n⚠️ Yeni nömrə alına bilmədi: <code>{new_res}</code>",
+                call.message.chat.id, call.message.message_id, parse_mode="HTML"
+            )
+    finally:
+        _ACTIVE_SWAP_USERS.discard(uid)
 
 # ================= ADMİN PANEL CALLBACK-LƏRİ =================
 async def build_user_card(t_uid: int):
