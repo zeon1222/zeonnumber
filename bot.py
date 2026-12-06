@@ -1886,6 +1886,9 @@ async def cb_buy_number(call):
                 await bot.send_message(adm, "🚨 Grizzly hesabında balans bitib!")
             except Exception:
                 pass
+    elif "NO_NUMBERS" in res:
+        await update_balance(uid, price)
+        await bot.answer_callback_query(call.id, "❌ Hazırda bu ölkə üçün aktiv nömrə yoxdur. Balansınızdan pul çıxılmadı, bir az sonra yenidən yoxlayın.", show_alert=True)
     else:
         await update_balance(uid, price)
         await bot.answer_callback_query(call.id, f"❌ Xəta: {res}", show_alert=True)
@@ -1980,7 +1983,7 @@ async def cb_cancel(call):
         return
     res = await grizzly_request({"action": "setStatus", "id": act_id, "status": "8"})
     if "EARLY_CANCEL_DENIED" in res:
-        await bot.answer_callback_query(call.id, "⏳ Nömrə yeni alınıb. 2 dəqiqə sonra ləğv edə bilərsiniz.", show_alert=True)
+        await bot.answer_callback_query(call.id, "⏳ API hələ ləğvə icazə vermir (bəzi ölkələrdə 2–5 dəq gözləmə tələb olunur). Bir az sonra yenidən yoxlayın.", show_alert=True)
         return
     if "BAD_STATUS" in res or "ERROR" in res:
         st_res = await grizzly_request({"action": "getStatus", "id": act_id})
@@ -2039,7 +2042,7 @@ async def cb_swap(call):
 
         res = await grizzly_request({"action": "setStatus", "id": act_id, "status": "8"})
         if "EARLY_CANCEL_DENIED" in res:
-            await bot.answer_callback_query(call.id, "⏳ Nömrə yeni alınıb. 2 dəqiqə sonra dəyişə bilərsiniz.", show_alert=True)
+            await bot.answer_callback_query(call.id, "⏳ API hələ dəyişməyə icazə vermir (bəzi ölkələrdə 2–5 dəq gözləmə tələb olunur). Bir az sonra yenidən yoxlayın.", show_alert=True)
             return
         if "BAD_STATUS" in res or "ERROR" in res:
             st_res = await grizzly_request({"action": "getStatus", "id": act_id})
