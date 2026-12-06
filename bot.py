@@ -3077,7 +3077,7 @@ async def run_stock_growth_check(manual_uid: int = None) -> int:
     for diff, sname, cname, old_cnt, new_cnt, sell_price in increases[:5]:
         post_text = (
             f"📊 Stok yeniləndi — @{BOT_USERNAME}\n\n"
-            f"🔹 {sname} ({cname}): {new_cnt:,} ədəd (əvvəl {old_cnt:,})\n"
+            f"🔹 {sname} ({cname}): +{diff:,} yeni nömrə\n"
             f"💰 Qiymət: {sell_price:.2f} AZN-dən başlayır\n\n"
             f"✅ Kod gəlməsə, pul 100% geri qaytarılır.\n"
             f"👉 @{BOT_USERNAME}"
