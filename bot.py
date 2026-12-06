@@ -204,7 +204,7 @@ PEAKERR_API_KEY = os.getenv("PEAKERR_API_KEY", "")
 PEAKERR_URL = "https://peakerr.com/api/v2"
 TEMP_MAIL_PRICE = 0.10
 CRYPTO_PAY_TOKEN = os.getenv("CRYPTO_PAY_TOKEN", "")
-STARS_PER_AZN = 42
+STARS_PER_AZN = 45
 DB_PATH = "bot_database.db"
 
 SERVICES = {
