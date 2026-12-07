@@ -639,11 +639,16 @@ async def send_otp_channel_log(scode: str, cid: str, phone: str, otp_code: str):
     ch_url = f"https://t.me/{req_ch.lstrip('@')}" if (req_ch != "off" and req_ch) else f"https://t.me/{BOT_USERNAME}"
 
     kb = InlineKeyboardMarkup()
+    try:
+        from telebot.types import CopyTextButton
+        otp_btn = InlineKeyboardButton(f"🔑 {otp_code}", copy_text=CopyTextButton(text=str(otp_code)))
+    except Exception:
+        otp_btn = InlineKeyboardButton(f"🔑 {otp_code}", callback_data="noop")
     kb.row(
         InlineKeyboardButton("📢 Channel", url=ch_url),
-        InlineKeyboardButton(f"🔑 {otp_code}", callback_data="noop")
+        otp_btn
     )
-    kb.row(InlineKeyboardButton("📞 Get Number", url=f"https://t.me/{BOT_USERNAME}"))
+    kb.row(InlineKeyboardButton("📞 Get Number", url=f"https://t.me/{BOT_USERNAME}?start=otp"))
     text = f"{c_label} | {s_label} | <code>{masked}</code>"
     try:
         await bot.send_message(log_ch, text, parse_mode="HTML", reply_markup=kb)
@@ -665,17 +670,20 @@ async def send_admin_log(text: str):
 async def check_subscription(user_id: int) -> bool:
     if user_id in ADMIN_IDS:
         return True
-    ch = (await get_setting("req_channel", "off")).strip()
-    if ch.lower() == "off" or not ch:
-        return True
-    if not ch.startswith("@") and not ch.startswith("-"):
-        ch = "@" + ch
-    try:
-        member = await bot.get_chat_member(ch, user_id)
-        return member.status in ["member", "administrator", "creator"]
-    except Exception as e:
-        print(f"Kanal yoxlama xətası ({ch}):", e)
-        return False
+    for key in ("req_channel", "log_channel"):
+        ch = (await get_setting(key, "off")).strip()
+        if ch.lower() == "off" or not ch:
+            continue
+        if not ch.startswith("@") and not ch.startswith("-"):
+            ch = "@" + ch
+        try:
+            member = await bot.get_chat_member(ch, user_id)
+            if member.status not in ["member", "administrator", "creator"]:
+                return False
+        except Exception as e:
+            print(f"Kanal yoxlama xətası ({ch}):", e)
+            return False
+    return True
 
 async def process_ref_join_bonus(user_id: int):
     ref_id = None
@@ -723,10 +731,11 @@ async def ensure_access(user_id: int, chat_id: int) -> dict | None:
         await bot.send_message(chat_id, t["rules_title"], parse_mode="HTML", reply_markup=kb)
         return None
     if not await check_subscription(user_id):
-        ch = (await get_setting("req_channel", "")).strip()
         kb = InlineKeyboardMarkup()
-        if ch and not ch.startswith("-"):
-            kb.row(InlineKeyboardButton(t["sub_btn"], url=f"https://t.me/{ch.lstrip('@')}"))
+        for key, label in (("req_channel", t["sub_btn"]), ("log_channel", "📢 OTP Kanalı")):
+            ch = (await get_setting(key, "off")).strip()
+            if ch and ch.lower() != "off" and not ch.startswith("-"):
+                kb.row(InlineKeyboardButton(label, url=f"https://t.me/{ch.lstrip('@')}"))
         kb.row(InlineKeyboardButton(t["sub_check"], callback_data="check_sub"))
         await bot.send_message(chat_id, t["sub_req"], reply_markup=kb)
         return None
