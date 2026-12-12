@@ -223,7 +223,7 @@ SERVICES = {
 }
 
 COUNTRIES = {
-    "🇦🇿 Azərbaycan": "156",
+    "🇦🇿 Azərbaycan": "35",
     "🇹🇷 Türkiyə": "62",
     "🇷🇺 Rusiya": "0",
     "🇬🇪 Gürcüstan": "128",
@@ -507,7 +507,7 @@ async def init_db():
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS accepted_rules INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active INTEGER DEFAULT 1",
             "ALTER TABLE promocodes ADD COLUMN IF NOT EXISTS expires_at TEXT DEFAULT NULL",
-            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS country_id TEXT DEFAULT '156'",
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS country_id TEXT DEFAULT '35'",
             "ALTER TABLE orders ADD COLUMN IF NOT EXISTS got_code INTEGER DEFAULT 0",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_earned REAL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS query_credits INTEGER DEFAULT 1",
@@ -614,7 +614,7 @@ def mask_phone(phone: str) -> str:
     return phone[:2] + "xxxx"
 
 COUNTRY_SHORT = {
-    "156": "🇦🇿 AZ", "62": "🇹🇷 TR", "0": "🇷🇺 RU", "128": "🇬🇪 GE",
+    "35": "🇦🇿 AZ", "62": "🇹🇷 TR", "0": "🇷🇺 RU", "128": "🇬🇪 GE",
     "187": "🇺🇸 US", "1": "🇺🇦 UA", "2": "🇰🇿 KZ", "16": "🇬🇧 UK",
     "43": "🇩🇪 DE", "78": "🇫🇷 FR", "15": "🇵🇱 PL", "48": "🇳🇱 NL",
     "6": "🇮🇩 ID", "4": "🇵🇭 PH", "10": "🇻🇳 VN", "73": "🇧🇷 BR",
@@ -2014,7 +2014,7 @@ async def _cb_buy_number_impl(call):
         await update_balance(uid, price)
         await bot.answer_callback_query(call.id, f"❌ Xəta: {res}", show_alert=True)
 
-async def wait_for_sms(uid: int, act_id: str, phone: str, price: float, scode: str = 'wa', cid: str = '156'):
+async def wait_for_sms(uid: int, act_id: str, phone: str, price: float, scode: str = 'wa', cid: str = '35'):
     for _ in range(180):
         await asyncio.sleep(5)
         async with aiosqlite.connect(DB_PATH) as db:
@@ -2088,7 +2088,7 @@ async def cb_new_code(call):
             await db.commit()
         await bot.answer_callback_query(call.id, "🔄")
         await bot.send_message(call.from_user.id, f"🔄 <code>+{row[1]}</code> üçün yeni kod gözlənilir...", parse_mode="HTML")
-        asyncio.create_task(wait_for_sms(row[0], act_id, row[1], row[2], row[4] or 'wa', row[5] or '156'))
+        asyncio.create_task(wait_for_sms(row[0], act_id, row[1], row[2], row[4] or 'wa', row[5] or '35'))
     else:
         await bot.answer_callback_query(call.id, f"❌ {res}", show_alert=True)
 
@@ -3527,9 +3527,9 @@ async def main():
     asyncio.create_task(stock_growth_watcher_loop())
     asyncio.create_task(smm_watcher_loop())
     asyncio.create_task(daily_report_loop())
+    await bot.delete_webhook(drop_pending_updates=True)
     while True:
         try:
-            await bot.delete_webhook(drop_pending_updates=False)
             await bot.infinity_polling(timeout=20, request_timeout=25)
         except Exception as e:
             print(f"Polling dayandı, 5s sonra yenidən başladılır: {e}", flush=True)
