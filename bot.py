@@ -3527,7 +3527,13 @@ async def main():
     asyncio.create_task(stock_growth_watcher_loop())
     asyncio.create_task(smm_watcher_loop())
     asyncio.create_task(daily_report_loop())
-    await bot.infinity_polling()
+    while True:
+        try:
+            await bot.delete_webhook(drop_pending_updates=False)
+            await bot.infinity_polling(timeout=20, request_timeout=25)
+        except Exception as e:
+            print(f"Polling dayandı, 5s sonra yenidən başladılır: {e}", flush=True)
+            await asyncio.sleep(5)
 
 if __name__ == "__main__":
     asyncio.run(main())
