@@ -219,7 +219,9 @@ SERVICES = {
     "📱 WhatsApp": "wa",
     "✈️ Telegram": "tg",
     "📸 Instagram": "ig",
-    "🎵 TikTok": "lf"
+    "🎵 TikTok": "lf",
+    "🔍 Google / Gmail": "go",
+    "🌐 Digər Sayt (Any Other)": "ot"
 }
 
 COUNTRIES = {
@@ -626,7 +628,9 @@ SERVICE_SHORT = {
     "wa": "📱 WhatsApp",
     "tg": "✈️ Telegram",
     "ig": "📸 Instagram",
-    "lf": "🎵 TikTok"
+    "lf": "🎵 TikTok",
+    "go": "🔍 Google",
+    "ot": "🌐 Digər Sayt"
 }
 
 async def send_otp_channel_log(scode: str, cid: str, phone: str, otp_code: str):
@@ -1958,8 +1962,9 @@ async def cb_confirm_country(call):
     kb = InlineKeyboardMarkup()
     kb.row(InlineKeyboardButton(f"✅ Al ({sell_price} AZN)", callback_data=f"confirm_{scode}_{cid}_{sell_price}_{cost_azn}"))
     kb.row(InlineKeyboardButton("🔙", callback_data=f"srv_{scode}"))
+    extra_note = "\n\nℹ️ <i>Kataloqda olmayan digər sayt/tətbiqlər üçündür (WA, TG, Google, IG, TikTok kodları bu bölməyə gəlmir).</i>" if scode == "ot" else ""
     await safe_edit(
-        f"🌍 <b>{html.escape(cname)}</b>\n📲 <b>{html.escape(sname)}</b>\n💵 <b>{sell_price} AZN</b>\n📦 <b>{count}</b>",
+        f"🌍 <b>{html.escape(cname)}</b>\n📲 <b>{html.escape(sname)}</b>\n💵 <b>{sell_price} AZN</b>\n📦 <b>{count}</b>{extra_note}",
         call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=kb
     )
 
