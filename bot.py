@@ -449,6 +449,7 @@ async def init_db():
             status TEXT DEFAULT 'PENDING',
             created_at TEXT
         )""")
+        await db.execute("ALTER TABLE payments ADD COLUMN IF NOT EXISTS receipt_uid TEXT")
         await db.execute("""
         CREATE TABLE IF NOT EXISTS promocodes (
             code TEXT PRIMARY KEY,
@@ -1353,6 +1354,51 @@ async def cryptobot_check_invoice(invoice_id: int):
         pass
     return None
 
+async def send_card_payment_instructions(chat_id: int, uid: int, raw_amount: float):
+    today = baku_now().strftime("%Y-%m-%d")
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM payments WHERE user_id = ? AND status = 'PENDING'", (uid,)) as cur:
+            pending_cnt = (await cur.fetchone())[0] or 0
+        if pending_cnt > 0:
+            await bot.send_message(chat_id, "⏳ Artıq yoxlanışda olan kart ödənişi sorğunuz var. Admin təsdiqlədikdən sonra yeni ödəniş edə bilərsiniz.")
+            return
+        async with db.execute("SELECT SUM(amount) FROM payments WHERE user_id = ? AND status IN ('PENDING', 'APPROVED') AND created_at LIKE ?", (uid, f"{today}%")) as cur:
+            today_dep = (await cur.fetchone())[0] or 0.0
+        async with db.execute("SELECT amount FROM payments WHERE status = 'PENDING'") as cur:
+            active_amounts = {round(float(r[0]), 2) for r in await cur.fetchall() if r[0] is not None}
+
+    if not math.isfinite(raw_amount) or raw_amount < MIN_DEPOSIT or today_dep + raw_amount > DAILY_DEPOSIT_LIMIT:
+        await bot.send_message(chat_id, f"❌ Məbləğ {MIN_DEPOSIT} AZN-dən az və ya günlük limitdən ({DAILY_DEPOSIT_LIMIT} AZN) çox ola bilməz.")
+        return
+
+    amount = round(raw_amount, 2)
+    if amount == int(amount) or amount in active_amounts:
+        start_k = (uid % 19) + 1
+        offsets = [((start_k + i - 1) % 49) + 1 for i in range(49)]
+        for k in offsets:
+            cand = round(amount + (k / 100.0), 2)
+            if cand not in active_amounts and today_dep + cand <= DAILY_DEPOSIT_LIMIT:
+                amount = cand
+                break
+
+    raw_cards = (await get_setting("card_number")) or ""
+    cards = [c.strip() for c in raw_cards.replace("\n", ";").split(";") if c.strip()]
+    chosen_card = html.escape(random.choice(cards) if cards else raw_cards)
+
+    user_states[uid] = {"step": "waiting_proof", "amount": amount}
+    kb = InlineKeyboardMarkup()
+    kb.row(InlineKeyboardButton("❌ Ödənişi Ləğv Et", callback_data="card_pay_cancel"))
+    await bot.send_message(
+        chat_id,
+        f"💳 <b>Kartla Balans Artımı</b>\n\n"
+        f"🏦 Kart: <code>{chosen_card}</code>\n"
+        f"💵 Köçürüləcək dəqiq məbləğ: <b>{amount:.2f} AZN</b>\n\n"
+        f"⚠️ <i>Ödənişin dərhal tanınması üçün qəpik hissəsi daxil olmaqla <b>dəqiq {amount:.2f} AZN</b> köçürün.</i>\n\n"
+        f"📸 Köçürmədən sonra <b>qəbz (çek) şəklini və ya PDF faylını</b> bura göndərin:",
+        parse_mode="HTML",
+        reply_markup=kb
+    )
+
 @bot.callback_query_handler(func=lambda call: call.data == "pay_menu_card")
 async def cb_pay_card_menu(call):
     if not await ensure_access(call.from_user.id, call.message.chat.id):
@@ -1361,14 +1407,52 @@ async def cb_pay_card_menu(call):
     uid = call.from_user.id
     today = baku_now().strftime("%Y-%m-%d")
     async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM payments WHERE user_id = ? AND status = 'PENDING'", (uid,)) as cur:
+            pending_cnt = (await cur.fetchone())[0] or 0
+        if pending_cnt > 0:
+            await bot.answer_callback_query(call.id, "⏳ Artıq yoxlanışda olan ödənişiniz var!", show_alert=True)
+            return
         async with db.execute("SELECT SUM(amount) FROM payments WHERE user_id = ? AND status IN ('PENDING', 'APPROVED') AND created_at LIKE ?", (uid, f"{today}%")) as cur:
             today_dep = (await cur.fetchone())[0] or 0.0
     if today_dep >= DAILY_DEPOSIT_LIMIT:
         await bot.answer_callback_query(call.id, f"⚠️ Gündəlik limit ({DAILY_DEPOSIT_LIMIT} AZN) dolub.", show_alert=True)
         return
     user_states[uid] = {"step": "waiting_amount", "today_dep": today_dep}
+    kb = InlineKeyboardMarkup()
+    kb.row(
+        InlineKeyboardButton("💳 3 AZN", callback_data="card_amt_3"),
+        InlineKeyboardButton("💳 5 AZN", callback_data="card_amt_5"),
+    )
+    kb.row(
+        InlineKeyboardButton("💳 10 AZN", callback_data="card_amt_10"),
+        InlineKeyboardButton("💳 20 AZN", callback_data="card_amt_20"),
+    )
+    kb.row(InlineKeyboardButton("❌ Ləğv et", callback_data="card_pay_cancel"))
     await bot.answer_callback_query(call.id)
-    await bot.send_message(call.message.chat.id, f"💳 Məbləği (AZN) yazın (Min: {MIN_DEPOSIT} AZN):")
+    await bot.send_message(
+        call.message.chat.id,
+        f"💳 <b>Kartla Ödəniş</b>\n\nAşağıdan hazır məbləğ seçin və ya istədiyiniz məbləği (AZN) yazın (Min: {MIN_DEPOSIT} AZN):",
+        parse_mode="HTML",
+        reply_markup=kb
+    )
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("card_amt_"))
+async def cb_pay_card_quick_amount(call):
+    if not await ensure_access(call.from_user.id, call.message.chat.id):
+        await bot.answer_callback_query(call.id)
+        return
+    if is_rate_limited(call.from_user.id, "card_amt", 2.0):
+        await bot.answer_callback_query(call.id, "⏳ Gözləyin...")
+        return
+    amt = float(call.data.split("_")[2])
+    await bot.answer_callback_query(call.id)
+    await send_card_payment_instructions(call.message.chat.id, call.from_user.id, amt)
+
+@bot.callback_query_handler(func=lambda call: call.data == "card_pay_cancel")
+async def cb_pay_card_cancel(call):
+    user_states.pop(call.from_user.id, None)
+    await bot.answer_callback_query(call.id, "❌ Ləğv edildi")
+    await safe_edit("❌ Kartla ödəniş ləğv edildi.", call.message.chat.id, call.message.message_id)
 
 @bot.callback_query_handler(func=lambda call: call.data == "pay_menu_crypto")
 async def cb_pay_crypto_menu(call):
@@ -2697,6 +2781,30 @@ async def cb_sup_reply(call):
     await bot.send_message(call.message.chat.id, f"✍️ <code>{target_uid}</code> üçün cavabınızı yazın:", parse_mode="HTML")
     await bot.answer_callback_query(call.id)
 
+@bot.callback_query_handler(func=lambda call: call.data.startswith("pay_edit_"))
+async def cb_pay_edit_prompt(call):
+    if call.from_user.id not in ADMIN_IDS:
+        return
+    pay_id = int(call.data.split("_")[2])
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT user_id, amount, status FROM payments WHERE id = ?", (pay_id,)) as cur:
+            row = await cur.fetchone()
+    if not row or row[2] != "PENDING":
+        await bot.answer_callback_query(call.id, "⚠️ Bu ödəniş artıq emal edilib!", show_alert=True)
+        return
+    user_states[call.from_user.id] = {
+        "step": "adm_pay_edit",
+        "pay_id": pay_id,
+        "msg_chat_id": call.message.chat.id,
+        "msg_id": call.message.message_id
+    }
+    await bot.answer_callback_query(call.id)
+    await bot.send_message(
+        call.message.chat.id,
+        f"✏️ <b>Ödəniş #{pay_id}</b> (İstifadəçi: <code>{row[0]}</code>, Sorğu: <b>{row[1]:.2f} AZN</b>)\n\nKarta faktiki daxil olan məbləği (AZN) yazın:",
+        parse_mode="HTML"
+    )
+
 @bot.callback_query_handler(func=lambda call: call.data.startswith("pay_ok_") or call.data.startswith("pay_no_"))
 async def cb_pay_decision(call):
     if call.from_user.id not in ADMIN_IDS:
@@ -3168,33 +3276,93 @@ async def handle_messages(message):
                 pass
         await bot.send_message(message.chat.id, "✅ Mesajınız göndərildi.")
 
-    elif step == "waiting_amount" and message.content_type == "text":
+    elif step == "adm_pay_edit" and uid in ADMIN_IDS and message.content_type == "text":
         try:
-            amount = round(float(message.text.replace(",", ".")), 2)
-            today = baku_now().strftime("%Y-%m-%d")
-            async with aiosqlite.connect(DB_PATH) as db:
-                async with db.execute("SELECT SUM(amount) FROM payments WHERE user_id = ? AND status IN ('PENDING', 'APPROVED') AND created_at LIKE ?", (uid, f"{today}%")) as cur:
-                    today_dep = (await cur.fetchone())[0] or 0.0
-            if not math.isfinite(amount) or amount < MIN_DEPOSIT or today_dep + amount > DAILY_DEPOSIT_LIMIT:
-                await bot.send_message(message.chat.id, f"❌ Məbləğ {MIN_DEPOSIT} AZN-dən az və ya günlük limitdən çox ola bilməz.")
+            real_amt = round(float(message.text.replace(",", ".")), 2)
+            if not math.isfinite(real_amt) or real_amt <= 0 or real_amt > 5000:
+                await bot.send_message(message.chat.id, "❌ Düzgün müsbət məbləğ yazın.")
                 return
-            user_states[uid] = {"step": "waiting_proof", "amount": amount}
-            card = html.escape(await get_setting("card_number"))
-            await bot.send_message(message.chat.id, f"💳 Kart: <code>{card}</code>\n💵 Məbləğ: <b>{amount} AZN</b>\n\nÇək şəklini və ya saatı yazın:", parse_mode="HTML")
         except ValueError:
-            await bot.send_message(message.chat.id, "❌ Rəqəm yazın.")
+            await bot.send_message(message.chat.id, "❌ Yalnız rəqəm yazın (məs: 5.00).")
+            return
+        pay_id = state["pay_id"]
+        msg_chat_id = state.get("msg_chat_id")
+        msg_id = state.get("msg_id")
+        user_states.pop(uid, None)
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("UPDATE payments SET status = 'APPROVED', amount = ? WHERE id = ? AND status = 'PENDING'", (real_amt, pay_id))
+            if cur.rowcount == 0:
+                await bot.send_message(message.chat.id, "⚠️ Bu ödəniş artıq emal edilib.")
+                return
+            async with db.execute("SELECT user_id FROM payments WHERE id = ?", (pay_id,)) as c2:
+                target_uid = (await c2.fetchone())[0]
+            await db.commit()
+        await update_balance(target_uid, real_amt)
+        if msg_chat_id and msg_id:
+            try:
+                await bot.edit_message_reply_markup(msg_chat_id, msg_id, reply_markup=None)
+            except Exception:
+                pass
+        await bot.send_message(message.chat.id, f"✅ Ödəniş #{pay_id} faktiki məbləğlə təsdiqləndi (<code>{target_uid}</code> -> <b>+{real_amt:.2f} AZN</b>).", parse_mode="HTML")
+        try:
+            await bot.send_message(target_uid, f"🎉 Ödənişiniz təsdiqləndi! Balansınıza <b>{real_amt:.2f} AZN</b> əlavə edildi.", parse_mode="HTML")
+        except Exception:
+            pass
+        await give_ref_deposit_bonus(target_uid, real_amt)
+
+    elif step == "waiting_amount" and message.content_type == "text":
+        if message.text.startswith("/"):
+            user_states.pop(uid, None)
+            return
+        try:
+            raw_amt = round(float(message.text.replace(",", ".")), 2)
+            await send_card_payment_instructions(message.chat.id, uid, raw_amt)
+        except ValueError:
+            await bot.send_message(message.chat.id, "❌ Rəqəm yazın (məs: 5).")
 
     elif step == "waiting_proof":
+        if message.content_type == "text" and message.text.startswith("/"):
+            user_states.pop(uid, None)
+            return
+        receipt_uid = None
+        if message.content_type == "photo":
+            receipt_uid = message.photo[-1].file_unique_id
+        elif message.content_type == "document":
+            receipt_uid = message.document.file_unique_id
+        elif message.content_type == "text":
+            if len(message.text.strip()) < 4:
+                await bot.send_message(message.chat.id, "❌ Zəhmət olmasa qəbz şəklini, PDF faylını və ya tam əməliyyat məlumatını göndərin.")
+                return
+        else:
+            await bot.send_message(message.chat.id, "❌ Yalnız qəbz şəkli, PDF fayl və ya əməliyyat mətni göndərə bilərsiniz.")
+            return
+
+        if receipt_uid:
+            async with aiosqlite.connect(DB_PATH) as db:
+                async with db.execute("SELECT id FROM payments WHERE receipt_uid = ? AND status IN ('PENDING', 'APPROVED')", (receipt_uid,)) as cur:
+                    if await cur.fetchone():
+                        await bot.send_message(message.chat.id, "❌ Bu qəbz artıq sistemdə istifadə olunub! Yeni ödəniş qəbzini göndərin.")
+                        return
+
         amount = state["amount"]
         user_states.pop(uid, None)
         now_str = baku_now().strftime("%Y-%m-%d %H:%M:%S")
         async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute("INSERT INTO payments (user_id, amount, status, created_at) VALUES (?, ?, 'PENDING', ?)", (uid, amount, now_str))
+            cur = await db.execute(
+                "INSERT INTO payments (user_id, amount, status, created_at, receipt_uid) VALUES (?, ?, 'PENDING', ?, ?)",
+                (uid, amount, now_str, receipt_uid)
+            )
             pay_id = cur.lastrowid
             await db.commit()
+
         kb = InlineKeyboardMarkup()
-        kb.row(InlineKeyboardButton("✅ Təsdiqlə", callback_data=f"pay_ok_{pay_id}"), InlineKeyboardButton("❌ Rədd et", callback_data=f"pay_no_{pay_id}"))
-        cap = f"🔔 <b>Ödəniş #{pay_id}</b>\n👤 <code>{uid}</code>\n💵 <b>{amount} AZN</b>"
+        kb.row(
+            InlineKeyboardButton(f"✅ Təsdiqlə ({amount:.2f} AZN)", callback_data=f"pay_ok_{pay_id}"),
+            InlineKeyboardButton("❌ Rədd et", callback_data=f"pay_no_{pay_id}")
+        )
+        kb.row(InlineKeyboardButton("✏️ Faktiki Məbləğlə Təsdiqlə", callback_data=f"pay_edit_{pay_id}"))
+        uname = f"@{message.from_user.username}" if message.from_user.username else "Yoxdur"
+        cap = f"🔔 <b>Kart Ödənişi #{pay_id}</b>\n👤 <code>{uid}</code> ({uname})\n💵 Gözlənilən: <b>{amount:.2f} AZN</b>"
         for adm in ADMIN_IDS:
             try:
                 if message.content_type == "photo":
@@ -3202,10 +3370,10 @@ async def handle_messages(message):
                 elif message.content_type == "document":
                     await bot.send_document(adm, message.document.file_id, caption=cap, parse_mode="HTML", reply_markup=kb)
                 else:
-                    await bot.send_message(adm, cap + f"\n🕒 <code>{html.escape(message.text or '')}</code>", parse_mode="HTML", reply_markup=kb)
+                    await bot.send_message(adm, cap + f"\n📝 <code>{html.escape(message.text or '')}</code>", parse_mode="HTML", reply_markup=kb)
             except Exception:
                 pass
-        await bot.send_message(message.chat.id, "✅ Adminə göndərildi.")
+        await bot.send_message(message.chat.id, "✅ Qəbz adminə göndərildi. Təsdiqləndikdən sonra balansınız avtomatik artacaq.")
 
     elif uid in ADMIN_IDS and message.content_type == "text":
         user_states.pop(uid, None)
